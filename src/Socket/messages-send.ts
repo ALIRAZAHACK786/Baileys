@@ -326,16 +326,31 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			const lidResults = result.list.filter(a => !!a.lid)
 			if (lidResults.length > 0) {
 				logger.trace('Storing LID maps from device call')
-				await signalRepository.lidMapping.storeLIDPNMappings(lidResults.map(a => ({ lid: a.lid as string, pn: a.id })))
+				const storedMappings = await signalRepository.lidMapping.storeLIDPNMappings(
+					lidResults.map(a => ({ lid: a.lid as string, pn: a.id }))
+				)
+				const newlyMappedUsers = new Set(storedMappings.map(pair => pair.lidUser))
+				const isNewlyMapped = (lid: string) => newlyMappedUsers.has(jidDecode(lid)?.user ?? '')
+				const lids = lidResults.map(a => a.lid as string)
+				const newLids = lids.filter(isNewlyMapped)
+				const knownLids = lids.filter(lid => !isNewlyMapped(lid))
 
-				// Force-refresh sessions for newly mapped LIDs to align identity addressing
-				try {
-					const lids = lidResults.map(a => a.lid as string)
-					if (lids.length) {
-						await assertSessions(lids, true)
+				// Force-refresh only when a PN↔LID identity mapping is new or changed.
+				if (newLids.length) {
+					try {
+						await assertSessions(newLids, true)
+					} catch (err) {
+						logger.warn({ err, count: newLids.length }, 'failed to assert sessions for newly mapped LIDs')
 					}
-				} catch (e) {
-					logger.warn({ e, count: lidResults.length }, 'failed to assert sessions for newly mapped LIDs')
+				}
+
+				// Known LIDs need normal validation, not a forced session replacement on every send.
+				if (knownLids.length) {
+					try {
+						await assertSessions(knownLids)
+					} catch (err) {
+						logger.warn({ err, count: knownLids.length }, 'failed to assert sessions for known LIDs')
+					}
 				}
 			}
 
@@ -1290,7 +1305,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		}
 	})
 
-	return {
+	const messageSocket = {
 		...sock,
 		userDevicesCache,
 		devicesMutex,
@@ -1447,5 +1462,66 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 				return fullMsg
 			}
 		}
+	}
+
+	return {
+		...messageSocket,
+		/**
+		 * Mark a received WhatsApp Status as viewed.
+		 * Status receipts must retain the status author as participant; without it,
+		 * WhatsApp may reject or silently ignore the read receipt.
+		 */
+		readStatus: async (statusKey: WAMessageKey, authorJid?: string) => {
+			if (statusKey?.remoteJid !== 'status@broadcast' || !statusKey.id) {
+				throw new Boom('readStatus requires a valid status@broadcast message key')
+			}
+			const participant = authorJid || statusKey.participant || statusKey.participantAlt
+			if (!participant) {
+				throw new Boom('readStatus requires the status author JID as participant')
+			}
+			// A status view must notify the status author. readMessages() applies
+			// the account's global read-receipts privacy setting and may downgrade
+			// this to "read-self", which does not mark the author's status as viewed.
+			// AutoStatus explicitly requests a view, so send the status-specific
+			// "read" receipt with the author as participant.
+			return sendReceipt('status@broadcast', participant, [statusKey.id], 'read')
+		},
+		/**
+		 * React to a received WhatsApp Status using the status author's JID as the
+		 * sole status recipient. The reaction message gets its own message ID.
+		 */
+		reactToStatus: async (statusKey: WAMessageKey, emoji: string, authorJid?: string) => {
+			if (statusKey?.remoteJid !== 'status@broadcast' || !statusKey.id) {
+				throw new Boom('reactToStatus requires a valid status@broadcast message key')
+			}
+			const participant = authorJid || statusKey.participant || statusKey.participantAlt
+			if (!participant) {
+				throw new Boom('reactToStatus requires the status author JID as participant')
+			}
+			if (typeof emoji !== 'string' || !emoji.trim()) {
+				throw new Boom('reactToStatus requires a non-empty emoji')
+			}
+			const messageId = generateMessageIDV2(assertMeId(authState.creds))
+			return relayMessage('status@broadcast', {
+				reactionMessage: {
+					key: {
+						remoteJid: 'status@broadcast',
+						id: statusKey.id,
+						participant,
+						fromMe: false
+					},
+					text: emoji.trim()
+				}
+			}, {
+				messageId,
+				statusJidList: [participant]
+			})
+		},
+		/**
+		 * Publish a text, image, or video update to the account's WhatsApp Status.
+		 * Uses the same media upload, encryption and retry path as sendMessage.
+		 */
+		sendStatus: async (content: AnyMessageContent, options: MiscMessageGenerationOptions = {}) =>
+			messageSocket.sendMessage('status@broadcast', content, options)
 	}
 }

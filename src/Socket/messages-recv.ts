@@ -526,8 +526,12 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 								message: messageProto,
 								messageTimestamp: +child.attrs.t!
 							}).toJSON() as WAMessage
+							const serverId = String(child.attrs.server_id || child.attrs.message_id || fullMessage.key.id || '')
 							await upsertMessage(fullMessage, 'append')
-							logger.debug('Processed plaintext newsletter message')
+							// Expose the decoded original post separately: newsletterFetchMessages
+							// history responses may contain counters but omit the plaintext poll.
+							ev.emit('newsletter.message', { id: from, server_id: serverId, message: fullMessage })
+							logger.debug({ serverId, hasPoll: !!(fullMessage.message?.pollCreationMessage || fullMessage.message?.pollCreationMessageV2 || fullMessage.message?.pollCreationMessageV3), hasSecret: !!fullMessage.message?.messageContextInfo?.messageSecret }, 'Processed plaintext newsletter message')
 						} catch (error) {
 							logger.error({ error }, 'Failed to decode plaintext newsletter message')
 						}
@@ -1636,10 +1640,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						// Check if this is eligible for placeholder resend (matching WA Web filters).
 						const unavailableNode = getBinaryNodeChild(node, 'unavailable')
 						const unavailableType = unavailableNode?.attrs?.type
-						if (
-							unavailableType === 'bot_unavailable_fanout' ||
-							unavailableType === 'hosted_unavailable_fanout'
-						) {
+						if (unavailableType === 'bot_unavailable_fanout' || unavailableType === 'hosted_unavailable_fanout') {
 							logger.debug(
 								{ msgId: msg.key.id, unavailableType },
 								'skipping placeholder resend for excluded unavailable type'
@@ -1649,14 +1650,15 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						}
 
 						if (unavailableType === 'view_once_unavailable_fanout') {
-							// the phone sent a stub instead of the media (non-Android companion):
-							// keep the stub visible instead of dropping the message entirely
-							logger.info({ msgId: msg.key.id }, 'view-once message unavailable on this platform (non-Android companion)')
+							// Non-Android companions receive an explicit unavailable stub; a resend cannot restore this content.
+							logger.info(
+								{ msgId: msg.key.id },
+								'view-once message unavailable on this platform (non-Android companion)'
+							)
 							msg.messageStubParameters = [...(msg.messageStubParameters || []), 'view_once_unavailable']
 							acked = true
 							await sendMessageAck(node)
 						} else {
-
 							const messageAge = unixTimestampSeconds() - toNumber(msg.messageTimestamp)
 							if (messageAge > PLACEHOLDER_MAX_AGE_SECONDS) {
 								logger.debug({ msgId: msg.key.id, messageAge }, 'skipping placeholder resend for old message')
@@ -1664,18 +1666,12 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 								return sendMessageAck(node)
 							}
 
-							// Request the real content from the phone via placeholder resend PDO.
-							// Upsert the CIPHERTEXT stub as a placeholder (like WA Web's processPlaceholderMsg),
-							// and store the requestId in stubParameters[1] so users can correlate
-							// with the incoming PDO response event.
 							const cleanKey: proto.IMessageKey = {
 								remoteJid: msg.key.remoteJid,
 								fromMe: msg.key.fromMe,
 								id: msg.key.id,
 								participant: msg.key.participant
 							}
-							// Cache the original message metadata so the PDO response handler
-							// can preserve key fields (LID details etc.) that the phone may omit
 							const msgData: Partial<WAMessage> = {
 								key: msg.key,
 								messageTimestamp: msg.messageTimestamp,
@@ -1686,7 +1682,10 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 							requestPlaceholderResend(cleanKey, msgData)
 								.then(requestId => {
 									if (requestId && requestId !== 'RESOLVED') {
-										logger.debug({ msgId: msg.key.id, requestId }, 'requested placeholder resend for unavailable message')
+										logger.debug(
+											{ msgId: msg.key.id, requestId },
+											'requested placeholder resend for unavailable message'
+										)
 										ev.emit('messages.update', [
 											{
 												key: msg.key,
@@ -1696,12 +1695,15 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 									}
 								})
 								.catch(err => {
-									logger.warn({ err, msgId: msg.key.id }, 'failed to request placeholder resend for unavailable message')
+									logger.warn(
+										{ err, msgId: msg.key.id },
+										'failed to request placeholder resend for unavailable message'
+									)
 								})
 							acked = true
 							await sendMessageAck(node)
-							// Don't return — fall through to upsertMessage so the stub is emitted
-					}
+						}
+						// Continue to upsertMessage so either the placeholder or unavailable stub is emitted
 					} else {
 						// Skip retry for expired status messages (>24h old)
 						if (isJidStatusBroadcast(msg.key.remoteJid!)) {
@@ -1941,6 +1943,30 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 	}
 
+	// WhatsApp can deliver actual status messages as top-level <status> stanzas.
+	// When an encrypted payload is present, use the exact same Signal decrypt,
+	// message decode, receipt and upsert pipeline as an ordinary <message>.
+	// This restores contacts' status@broadcast events for AutoStatus and also
+	// exposes encrypted group-status messages. Transport-only stanzas still
+	// receive a plain ACK so they do not remain pending on the server.
+	const handleStatus = async (node: BinaryNode) => {
+		try {
+			if (getBinaryNodeChild(node, 'enc')) {
+				logger.debug(
+					{ from: node.attrs.from, id: node.attrs.id, type: node.attrs.type },
+					'forwarding encrypted status stanza through message decrypt pipeline'
+				)
+				await handleMessage(node)
+				return
+			}
+
+			await sendMessageAck(node)
+		} catch (error: unknown) {
+			const statusError = error instanceof Error ? error : new Error(String(error))
+			onUnexpectedError(statusError, 'handling status stanza')
+		}
+	}
+
 	/// processes a node with the given function
 	/// and adds the task to the existing buffer if we're buffering events
 	const processNodeWithBuffer = async <T>(
@@ -1954,19 +1980,6 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 		function execTask() {
 			return exec(node, false).catch(err => onUnexpectedError(err, identifier))
-		}
-	}
-
-	const handleStatus = async (node: BinaryNode) => {
-		try {
-			const from = node.attrs.from
-			if (from && (isJidGroup(from) || isJidStatusBroadcast(from)) && getBinaryNodeChild(node, 'enc')) {
-				await handleMessage(node)
-			} else {
-				await sendMessageAck(node)
-			}
-		} catch (error) {
-			onUnexpectedError(error instanceof Error ? error : new Error(String(error)), 'handling status stanza')
 		}
 	}
 
@@ -2034,11 +2047,9 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	ws.on('CB:notification', async (node: BinaryNode) => {
 		await processNode('notification', node, 'handling notification', handleNotification)
 	})
-
 	ws.on('CB:status', async (node: BinaryNode) => {
-		await processNode('status', node, 'handling status', handleStatus)
+		await processNode('status', node, 'processing status stanza', handleStatus)
 	})
-
 	ws.on('CB:ack,class:message', (node: BinaryNode) => {
 		handleBadAck(node).catch(error => onUnexpectedError(error, 'handling bad ack'))
 	})
