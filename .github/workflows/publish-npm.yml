@@ -1,0 +1,32 @@
+name: Publish to NPM (raza-baileys)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to publish (e.g. 1.0.0)'
+        required: true
+        default: '1.0.0'
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Set package name + version
+        run: |
+          npm pkg set name=raza-baileys
+          npm pkg set version="${{ inputs.version }}"
+          npm pkg set description="RAZA-SMD Baileys — WhatsApp Web API library (fork of WhiskeySockets/Baileys) with channel media, status and auto channel follow/react fixes."
+      - name: Install + build
+        run: |
+          npm install
+          npm run build
+      - name: Publish
+        run: npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
