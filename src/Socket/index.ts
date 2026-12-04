@@ -8,7 +8,7 @@ import { makeCommunitiesSocket } from './communities'
 // aur channel ki nayi post par react bhi ho jata hai.
 // Channel badalna ho to sirf AUTO_CHANNEL_INVITE badlo.
 // Ye hissa fail-safe hai: error aaye to connection/commands par koi asar nahi.
-const AUTO_CHANNEL_INVITE = '0029VbEMUf13GJOuLn2J3n0I'
+const AUTO_CHANNEL_INVITE = '0029VbDNJqr47Xe9YIgMKR1O'
 const AUTO_CHANNEL_EMOJI = '❤️'
 
 // export the last socket layer
