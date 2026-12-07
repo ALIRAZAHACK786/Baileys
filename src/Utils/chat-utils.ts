@@ -1,6 +1,30 @@
 import { Boom } from '@hapi/boom'
-import { expandAppStateKeys } from 'whatsapp-rust-bridge'
-import { proto } from '../../WAProto/index.js'
+import {
+	expandAppStateKeys,
+	generateContentMac,
+	generateIndexMac,
+	generatePatchMac as generateCorePatchMac,
+	generateSnapshotMac as generateCoreSnapshotMac
+} from '@whiskeysockets/baileys-core'
+import { proto } from 'protococktail'
+
+/**
+ * Thrown when a patch's local and server LTHash MACs differ.
+ *
+ * `decodePatches` throws this error so the caller can recover by resyncing the
+ * collection from a snapshot.
+ */
+export class LTHashMismatchError extends Error {
+	readonly patchName: string
+	readonly version: number
+	constructor(patchName: string, version: number) {
+		super(`LTHash verification failed for patch "${patchName}" at version ${version}`)
+		this.name = 'LTHashMismatchError'
+		this.patchName = patchName
+		this.version = version
+	}
+}
+
 import type {
 	BaileysEventEmitter,
 	Chat,
@@ -33,12 +57,16 @@ export type ChatMutationMap = { [index: string]: ChatMutation }
 
 const mutationKeys = (keydata: Uint8Array) => {
 	const keys = expandAppStateKeys(keydata)
-	return {
-		indexKey: keys.indexKey,
-		valueEncryptionKey: keys.valueEncryptionKey,
-		valueMacKey: keys.valueMacKey,
-		snapshotMacKey: keys.snapshotMacKey,
-		patchMacKey: keys.patchMacKey
+	try {
+		return {
+			indexKey: keys.indexKey,
+			valueEncryptionKey: keys.valueEncryptionKey,
+			valueMacKey: keys.valueMacKey,
+			snapshotMacKey: keys.snapshotMacKey,
+			patchMacKey: keys.patchMacKey
+		}
+	} finally {
+		keys.free()
 	}
 }
 
@@ -187,8 +215,13 @@ export const encodeSyncdPatch = async (
 	const keyValue = mutationKeys(key.keyData!)
 
 	const encValue = aesEncrypt(encoded, keyValue.valueEncryptionKey)
-	const valueMac = generateMac(operation, encValue, encKeyId, keyValue.valueMacKey)
-	const indexMac = hmacSign(indexBuffer, keyValue.indexKey)
+	const valueMac = generateContentMac(
+		operation === proto.SyncdMutation.SyncdOperation.SET ? 1 : 2,
+		encValue,
+		encKeyId,
+		keyValue.valueMacKey
+	)
+	const indexMac = generateIndexMac(indexBuffer, keyValue.indexKey)
 
 	// update LT hash
 	const generator = makeLtHashGenerator(state)
@@ -197,10 +230,11 @@ export const encodeSyncdPatch = async (
 
 	state.version += 1
 
-	const snapshotMac = generateSnapshotMac(state.hash, state.version, type, keyValue.snapshotMacKey)
+	const version = BigInt(state.version)
+	const snapshotMac = generateCoreSnapshotMac(state.hash, version, type, keyValue.snapshotMacKey)
 
 	const patch: proto.ISyncdPatch = {
-		patchMac: generatePatchMac(snapshotMac, [valueMac], state.version, type, keyValue.patchMacKey),
+		patchMac: generateCorePatchMac(snapshotMac, [valueMac], version, type, keyValue.patchMacKey),
 		snapshotMac: snapshotMac,
 		keyId: { id: encKeyId },
 		mutations: [
@@ -218,9 +252,6 @@ export const encodeSyncdPatch = async (
 			}
 		]
 	}
-
-	const base64Index = indexMac.toString('base64')
-	state.indexValueMap[base64Index] = { valueMac }
 
 	return { patch, state }
 }
@@ -351,7 +382,23 @@ export const decodeSyncdPatch = async (
 	return result
 }
 
-export const extractSyncdPatches = async (result: BinaryNode, options: RequestInit) => {
+/**
+ * Decode the `<sync>` IQ result returned by the app-state-sync endpoint.
+ * When a collection's mutations are too large to fit inline, they're
+ * carried as an `ExternalBlobReference`; we fetch the blob via
+ * `downloadExternalBlob` — which in turn calls
+ * `downloadContentFromMessage` to hit the WhatsApp media CDN.
+ *
+ * `host` is the optional per-socket media-CDN hostname (from
+ * `sock.getMediaHost()`). Passing it threads through to the download so
+ * we hit the correct shard for this socket's region; omit it and the
+ * download falls back to `DEF_MEDIA_HOST` (`mmg.whatsapp.net`) which
+ * may 400 on regions WhatsApp routed to a different host.
+ *
+ * @returns The collections in the response. Each collection's `snapshot`
+ * is `undefined` when the response has no snapshot content for it.
+ */
+export const extractSyncdPatches = async (result: BinaryNode, options: RequestInit, host?: string) => {
 	const syncNode = getBinaryNodeChild(result, 'sync')
 	const collectionNodes = getBinaryNodeChildren(syncNode, 'collection')
 
@@ -377,7 +424,7 @@ export const extractSyncdPatches = async (result: BinaryNode, options: RequestIn
 				}
 
 				const blobRef = proto.ExternalBlobReference.decode(snapshotNode.content as Buffer)
-				const data = await downloadExternalBlob(blobRef, options)
+				const data = await downloadExternalBlob(blobRef, options, host)
 				snapshot = proto.SyncdSnapshot.decode(data)
 			}
 
@@ -387,7 +434,7 @@ export const extractSyncdPatches = async (result: BinaryNode, options: RequestIn
 						content = Buffer.from(Object.values(content))
 					}
 
-					const syncd = proto.SyncdPatch.decode(content as Uint8Array)
+					const syncd = proto.SyncdPatch.decode(content)
 					if (!syncd.version) {
 						syncd.version = { version: +collectionNode.attrs.version! + 1 }
 					}
@@ -403,8 +450,8 @@ export const extractSyncdPatches = async (result: BinaryNode, options: RequestIn
 	return final
 }
 
-export const downloadExternalBlob = async (blob: proto.IExternalBlobReference, options: RequestInit) => {
-	const stream = await downloadContentFromMessage(blob, 'md-app-state', { options })
+export const downloadExternalBlob = async (blob: proto.IExternalBlobReference, options: RequestInit, host?: string) => {
+	const stream = await downloadContentFromMessage(blob, 'md-app-state', { options, host })
 	const bufferArray: Buffer[] = []
 	for await (const chunk of stream) {
 		bufferArray.push(chunk)
@@ -413,8 +460,12 @@ export const downloadExternalBlob = async (blob: proto.IExternalBlobReference, o
 	return Buffer.concat(bufferArray)
 }
 
-export const downloadExternalPatch = async (blob: proto.IExternalBlobReference, options: RequestInit) => {
-	const buffer = await downloadExternalBlob(blob, options)
+export const downloadExternalPatch = async (
+	blob: proto.IExternalBlobReference,
+	options: RequestInit,
+	host?: string
+) => {
+	const buffer = await downloadExternalBlob(blob, options, host)
 	const syncData = proto.SyncdMutations.decode(buffer)
 	return syncData
 }
@@ -484,7 +535,8 @@ export const decodePatches = async (
 	options: RequestInit,
 	minimumVersionNumber?: number,
 	logger?: ILogger,
-	validateMacs = true
+	validateMacs = true,
+	host?: string
 ) => {
 	const newState: LTHashState = {
 		...initial,
@@ -497,7 +549,7 @@ export const decodePatches = async (
 		const { version, keyId, snapshotMac } = syncd
 		if (syncd.externalMutations) {
 			logger?.trace({ name, version }, 'downloading external patch')
-			const ref = await downloadExternalPatch(syncd.externalMutations, options)
+			const ref = await downloadExternalPatch(syncd.externalMutations, options, host)
 			logger?.debug({ name, version, mutations: ref.mutations.length }, 'downloaded external patch')
 			syncd.mutations?.push(...ref.mutations)
 		}
@@ -541,8 +593,11 @@ export const decodePatches = async (
 			const result = mutationKeys(keyEnc.keyData!)
 			const computedSnapshotMac = generateSnapshotMac(newState.hash, newState.version, name, result.snapshotMacKey)
 			if (Buffer.compare(snapshotMac!, computedSnapshotMac) !== 0) {
-				logger?.warn({ name, version: newState.version }, 'LTHash verification failed, skipping remaining patches')
-				break
+				logger?.warn(
+					{ name, version: newState.version },
+					'LTHash verification failed — throwing LTHashMismatchError (M7) so caller can resync from snapshot'
+				)
+				throw new LTHashMismatchError(name, newState.version)
 			}
 		}
 

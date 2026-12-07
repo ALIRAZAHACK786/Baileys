@@ -1,5 +1,5 @@
 import { Boom } from '@hapi/boom'
-import { proto } from '../../WAProto/index.js'
+import { proto } from 'protococktail'
 import type { WAMessage, WAMessageKey } from '../Types'
 import type { SignalRepositoryWithLIDStore } from '../Types/Signal'
 import {
@@ -135,6 +135,38 @@ export const extractAddressingContext = (stanza: BinaryNode) => {
 }
 
 /**
+ * The sending device can put message-level context beside `deviceSentMessage`.
+ * Keep it on the unwrapped message so linked devices can resolve associations and message secrets.
+ */
+export const unwrapDeviceSentMessage = (msg: proto.IMessage): proto.IMessage => {
+	const inner = msg.deviceSentMessage?.message
+	if (!inner) {
+		return msg
+	}
+
+	const outerContext = msg.messageContextInfo
+	if (!outerContext) {
+		return inner
+	}
+
+	const innerContext = inner.messageContextInfo
+	const context: proto.IMessageContextInfo = {
+		...outerContext,
+		...Object.fromEntries(
+			Object.entries(innerContext ?? {}).filter(([, value]) => value !== null && value !== undefined)
+		)
+	}
+	// Protobuf decoding initializes an absent repeated field to an empty array.
+	if (!innerContext?.threadId?.length && outerContext.threadId?.length) {
+		context.threadId = outerContext.threadId
+	}
+
+	inner.messageContextInfo = context
+
+	return inner
+}
+
+/**
  * Decode the received node as a message.
  * @note this will only parse the message, not decrypt it
  */
@@ -162,7 +194,8 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 	const isMe = (jid: string) => areJidsSameUser(jid, meId)
 	const isMeLid = (jid: string) => areJidsSameUser(jid, meLid)
 
-	if (isPnUser(from) || isLidUser(from) || isHostedLidUser(from) || isHostedPnUser(from)) {
+	// Meta AI replies come from the bot's own `@bot` JID
+	if (isPnUser(from) || isLidUser(from) || isHostedLidUser(from) || isHostedPnUser(from) || isJidMetaAI(from)) {
 		if (recipient && !isJidMetaAI(recipient)) {
 			if (!isMe(from) && !isMeLid(from)) {
 				throw new Boom('receipient present, but msg not from me', { data: stanza })
@@ -339,18 +372,7 @@ export const decryptMessageNode = (
 						let msg: proto.IMessage = proto.Message.decode(
 							e2eType !== 'plaintext' ? unpadRandomMax16(msgBuffer) : msgBuffer
 						)
-						if (msg.deviceSentMessage?.message) {
-							const innerMessage = msg.deviceSentMessage.message
-							const outerContext = msg.messageContextInfo
-							msg = {
-								...innerMessage,
-								messageContextInfo: {
-									...outerContext,
-									...innerMessage.messageContextInfo
-								}
-							}
-						}
-
+						msg = unwrapDeviceSentMessage(msg)
 						if (msg.senderKeyDistributionMessage) {
 							//eslint-disable-next-line max-depth
 							try {
@@ -368,7 +390,7 @@ export const decryptMessageNode = (
 						} else {
 							fullMessage.message = msg
 						}
-					} catch (err: any) {
+					} catch (err: unknown) {
 						const errorContext = {
 							key: fullMessage.key,
 							err,
@@ -381,7 +403,7 @@ export const decryptMessageNode = (
 						logger.error(errorContext, 'failed to decrypt message')
 
 						fullMessage.messageStubType = proto.WebMessageInfo.StubType.CIPHERTEXT
-						fullMessage.messageStubParameters = [err.message.toString()]
+						fullMessage.messageStubParameters = [safeGetErrorMessage(err)]
 					}
 				}
 			}
@@ -401,4 +423,16 @@ export const decryptMessageNode = (
 function isSessionRecordError(error: any): boolean {
 	const errorMessage = error?.message || error?.toString() || ''
 	return DECRYPTION_RETRY_CONFIG.sessionRecordErrors.some(errorPattern => errorMessage.includes(errorPattern))
+}
+
+function safeGetErrorMessage(error: unknown): string {
+	if (error instanceof Error) {
+		return error.message
+	}
+
+	if (typeof error === 'object' && error !== null && 'message' in error) {
+		return String((error as { message: unknown }).message)
+	}
+
+	return String(error)
 }

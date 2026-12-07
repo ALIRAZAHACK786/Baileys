@@ -1,8 +1,9 @@
 import NodeCache from '@cacheable/node-cache'
 import { Boom } from '@hapi/boom'
 import { randomBytes } from 'crypto'
-import Long from 'long'
-import { proto } from '../../WAProto/index.js'
+import type Long from 'long'
+import { LRUCache } from 'lru-cache'
+import { proto } from 'protococktail'
 import {
 	DEFAULT_CACHE_TTLS,
 	KEY_BUNDLE_TYPE,
@@ -31,6 +32,7 @@ import {
 	Curve,
 	decodeMediaRetryNode,
 	decodeMessageNode,
+	decryptMessageAddon,
 	decryptMessageNode,
 	delay,
 	derivePairingCodeKey,
@@ -44,6 +46,7 @@ import {
 	getStatusFromReceiptType,
 	handleIdentityChange,
 	hkdf,
+	makeAddonParentLookup,
 	MISSING_KEYS_ERROR_TEXT,
 	NACK_REASONS,
 	NO_MESSAGE_FOUND_ERROR_TEXT,
@@ -53,11 +56,11 @@ import {
 	xmppPreKey,
 	xmppSignedPreKey
 } from '../Utils'
-import { makeMutex } from '../Utils/make-mutex'
+import { makeLockManager } from '../Utils/lock-manager'
 import { makeOfflineNodeProcessor, type MessageType } from '../Utils/offline-node-processor'
 import { buildAckStanza } from '../Utils/stanza-ack'
 import {
-	buildMergedTcTokenIndexWrite,
+	commitTcTokenWithIndex,
 	isTcTokenExpired,
 	readTcTokenIndex,
 	resolveIssuanceJid,
@@ -75,6 +78,8 @@ import {
 	getBinaryNodeChildren,
 	getBinaryNodeChildString,
 	getBinaryNodeChildUInt,
+	isHostedLidUser,
+	isHostedPnUser,
 	isJidGroup,
 	isJidNewsletter,
 	isJidStatusBroadcast,
@@ -86,7 +91,7 @@ import {
 	S_WHATSAPP_NET
 } from '../WABinary'
 import { extractGroupMetadata } from './groups'
-import { makeMessagesSocket } from './messages-send'
+import { makeMessagesSocket, messageAckKey, type PendingNewsletterAck } from './messages-send'
 
 type MexGqlData = Record<string, unknown>
 
@@ -110,7 +115,9 @@ function isValidEnforcementType(value: string | undefined): value is ReachoutTim
 export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	const { logger, retryRequestDelayMs, maxMsgRetryCount, getMessage, shouldIgnoreJid, enableAutoSessionRecreation } =
 		config
-	const sock = makeMessagesSocket(config)
+	const pendingMessageAcks = new Map<string, PendingNewsletterAck>()
+	const newsletterServerIds = new LRUCache<string, string>({ max: 1024 })
+	const sock = makeMessagesSocket(config, pendingMessageAcks, newsletterServerIds)
 	const {
 		userDevicesCache,
 		devicesMutex,
@@ -133,6 +140,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		sendPeerDataOperationMessage,
 		messageRetryManager,
 		registerSocketEndHandler,
+		registerConnectionEndHandler,
 		issuePrivacyTokens,
 		fetchAccountReachoutTimelock,
 		placeholderResendCache
@@ -140,8 +148,70 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 	const getLIDForPN = signalRepository.lidMapping.getLIDForPN.bind(signalRepository.lidMapping)
 
-	/** this mutex ensures that each retryRequest will wait for the previous one to finish */
-	const retryMutex = makeMutex()
+	/**
+	 * Per-(alt-jid) keyed lock for the pre-mutex LID-mapping & migration block
+	 * (H8). Two parallel inbound messages from the same alt-jid participant
+	 * previously both observed a null mapping, both called
+	 * `storeLIDPNMappings`, and both called `migrateSession`. The mutex below
+	 * serializes the "look up → store → migrate" sequence per participant so
+	 * exactly one migration fires per (genuinely-missing) mapping.
+	 */
+	const lidMigrationLocks = makeLockManager()
+
+	/**
+	 * Per-call-id lock so call events for one call are cached and emitted in
+	 * the order they arrive, even when an offer awaits its mapping write.
+	 */
+	const callLocks = makeLockManager()
+
+	/**
+	 * Per-(msgId,participant) keyed lock for `msgRetryCache` read-modify-write
+	 * (H9). The cache is mutated by two call paths — `sendRetryRequest`
+	 * (formerly nested under `retryMutex` → `messageMutex`) and
+	 * `updateSendMessageAgainCount` (under `receiptMutex`). Without a shared
+	 * lock chain, the classic `await get → +1 → await set` sequence loses
+	 * increments. The lock below makes the increment atomic across paths.
+	 */
+	const retryLocks = makeLockManager()
+	const retryLockRef = (msgId: string, participant: string) => ({
+		namespace: 'msg-retry',
+		id: `${msgId}:${participant}`
+	})
+	/**
+	 * Single-flight guard for `requestPlaceholderResend` (Stage 9). The cache-
+	 * based dedupe (\`get → set\`) had a race window: two concurrent calls for
+	 * the same message id could both observe the cache as empty and both
+	 * issue the placeholder resend. The lock collapses the get + set into
+	 * one critical section per id.
+	 */
+	const placeholderResendLocks = makeLockManager()
+
+	const incrementRetryAndGet = async (msgId: string, participant: string): Promise<number> => {
+		return retryLocks.withLock(retryLockRef(msgId, participant), async () => {
+			const key = `${msgId}:${participant}`
+			const next = ((await msgRetryCache.get<number>(key)) ?? 0) + 1
+			await msgRetryCache.set(key, next)
+			return next
+		})
+	}
+
+	/** Extracted from the inbound dispatch (Stage 6) to keep the call-site nesting flat. */
+	const attemptRetryRequest = async (node: BinaryNode): Promise<void> => {
+		try {
+			if (!ws.isOpen) {
+				logger.debug({ node }, 'Connection closed, skipping retry')
+				return
+			}
+
+			const encNode = getBinaryNodeChild(node, 'enc')
+			await sendRetryRequest(node, !encNode)
+			if (retryRequestDelayMs) {
+				await delay(retryRequestDelayMs)
+			}
+		} catch (err) {
+			logger.error({ err }, 'Failed to send retry')
+		}
+	}
 
 	const msgRetryCache =
 		config.msgRetryCounterCache ||
@@ -158,6 +228,8 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 	// Debounce identity-change session refreshes per JID to avoid bursts
 	const identityAssertDebounce = new NodeCache<boolean>({ stdTTL: 5, useClones: false })
+	/** In-flight identity refreshes — see handleIdentityChange M11 guard. */
+	const inFlightIdentityRefreshes = new Set<string>()
 
 	let sendActiveReceipts = false
 
@@ -192,18 +264,40 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			throw new Boom('Not authenticated')
 		}
 
-		if (await placeholderResendCache.get(messageKey?.id!)) {
-			logger.debug({ messageKey }, 'already requested resend')
+		// Guard against an undefined `messageKey.id`. Without this, the lock
+		// would acquire on the empty-string id (serializing every
+		// id-less caller through a single bucket) and the cache get/set
+		// would hit `undefined` as a key. Up the call stack `messageKey`
+		// is non-optional so the `id` check is the only real concern.
+		if (!messageKey.id) {
+			logger.warn({ messageKey }, 'requestPlaceholderResend called with undefined message id')
 			return
-		} else {
-			// Store original message data so PDO response handler can preserve
-			// metadata (LID details, timestamps, etc.) that the phone may omit
-			await placeholderResendCache.set(messageKey?.id!, msgData || true)
 		}
+
+		const resendId = messageKey.id
+
+		// Stage 9: collapse the previous `get → set` cache-dedupe into one
+		// per-id critical section so two concurrent callers can't both
+		// observe an empty cache and both fire the resend.
+		const alreadyHandled = await placeholderResendLocks.withLock(
+			{ namespace: 'placeholder-resend', id: resendId },
+			async () => {
+				if (await placeholderResendCache.get(resendId)) {
+					logger.debug({ messageKey }, 'already requested resend')
+					return true
+				}
+
+				// Store original message data so PDO response handler can preserve
+				// metadata (LID details, timestamps, etc.) that the phone may omit
+				await placeholderResendCache.set(resendId, msgData || true)
+				return false
+			}
+		)
+		if (alreadyHandled) return
 
 		await delay(2000)
 
-		if (!(await placeholderResendCache.get(messageKey?.id!))) {
+		if (!(await placeholderResendCache.get(resendId))) {
 			logger.debug({ messageKey }, 'message received while resend requested')
 			return 'RESOLVED'
 		}
@@ -218,9 +312,9 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 
 		setTimeout(async () => {
-			if (await placeholderResendCache.get(messageKey?.id!)) {
+			if (await placeholderResendCache.get(resendId)) {
 				logger.debug({ messageKey }, 'PDO message without response after 8 seconds. Phone possibly offline')
-				await placeholderResendCache.del(messageKey?.id!)
+				await placeholderResendCache.del(resendId)
 			}
 		}, 8_000)
 
@@ -581,34 +675,45 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		const msgId = msgKey.id!
 
 		if (messageRetryManager) {
-			// Check if we've exceeded max retries using the new system
-			if (messageRetryManager.hasExceededMaxRetries(msgId)) {
-				logger.debug({ msgId }, 'reached retry limit with new retry manager, clearing')
+			// M12 fold: atomic check-and-increment. `tryIncrement` reads the
+			// counter and increments it in a single sync block, so a parallel
+			// invocation for the same msgId cannot both pass the limit check.
+			const attempt = messageRetryManager.tryIncrement(msgId)
+			if (!attempt.proceed) {
+				logger.debug({ msgId, count: attempt.count }, 'reached retry limit with new retry manager, clearing')
 				messageRetryManager.markRetryFailed(msgId)
 				return
 			}
 
-			// Increment retry count using new system
-			const retryCount = messageRetryManager.incrementRetryCount(msgId)
+			// Derive a stable participant once. `String(undefined)` would
+			// yield the literal `'undefined'`, collapsing every
+			// participant-less stanza into one cache + lock bucket and
+			// breaking the per-(msgId, participant) isolation the retry
+			// counter relies on. Fall back to remoteJid, then to the
+			// stanza-level `from` attribute, which are always present.
+			const retryParticipant = msgKey?.participant ?? msgKey?.remoteJid ?? node.attrs.from!
 
-			// Use the new retry count for the rest of the logic
-			const key = `${msgId}:${msgKey?.participant}`
-			await msgRetryCache.set(key, retryCount)
+			// Mirror the retry count to the durable cache via the shared lock.
+			await retryLocks.withLock(retryLockRef(msgId, retryParticipant), async () => {
+				const key = `${msgId}:${retryParticipant}`
+				await msgRetryCache.set(key, attempt.count)
+			})
 		} else {
-			// Fallback to old system
-			const key = `${msgId}:${msgKey?.participant}`
-			let retryCount = (await msgRetryCache.get<number>(key)) || 0
-			if (retryCount >= maxMsgRetryCount) {
-				logger.debug({ retryCount, msgId }, 'reached retry limit, clearing')
-				await msgRetryCache.del(key)
+			// Same stable-fallback rationale as the retry-manager branch above.
+			const retryParticipant = msgKey?.participant ?? msgKey?.remoteJid ?? node.attrs.from!
+
+			// Fallback to old system — atomic increment via the shared lock so
+			// `sendRetryRequest` and `updateSendMessageAgainCount` (which both
+			// touch `msgRetryCache`) cannot lose increments to each other.
+			const next = await incrementRetryAndGet(msgId, retryParticipant)
+			if (next > maxMsgRetryCount) {
+				logger.debug({ retryCount: next, msgId }, 'reached retry limit, clearing')
+				await msgRetryCache.del(`${msgId}:${retryParticipant}`)
 				return
 			}
-
-			retryCount += 1
-			await msgRetryCache.set(key, retryCount)
 		}
 
-		const key = `${msgId}:${msgKey?.participant}`
+		const key = `${msgId}:${msgKey?.participant ?? msgKey?.remoteJid ?? node.attrs.from}`
 		const retryCount = (await msgRetryCache.get<number>(key)) || 1
 
 		const { account, signedPreKey, signedIdentityKey: identityKey } = authState.creds
@@ -792,6 +897,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				validateSession: signalRepository.validateSession,
 				assertSessions,
 				debounceCache: identityAssertDebounce,
+				inFlightRefreshes: inFlightIdentityRefreshes,
 				logger,
 				onBeforeSessionRefresh: reissueTcTokenAfterIdentityChange
 			})
@@ -1235,10 +1341,11 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			tcTokenIndexTimer = undefined
 		}
 
-		// Merge with whatever is already persisted so we don't clobber writes from other
-		// paths (history sync, concurrent sessions on the same store).
-		const write = await buildMergedTcTokenIndexWrite(authState.keys, tcTokenKnownJids)
-		return authState.keys.set({ tctoken: write })
+		// Stage 10 (closure of deferred tc-token item): the read+write is
+		// wrapped in `transactWith` on the index record so a concurrent
+		// `commitTcTokenWithIndex` on the send path can't observe the same
+		// pre-merge state and clobber the merged additions.
+		await commitTcTokenWithIndex(authState.keys, tcTokenKnownJids)
 	}
 
 	function scheduleTcTokenIndexSave() {
@@ -1310,9 +1417,9 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	}
 
 	const updateSendMessageAgainCount = async (id: string, participant: string) => {
-		const key = `${id}:${participant}`
-		const newValue = ((await msgRetryCache.get<number>(key)) || 0) + 1
-		await msgRetryCache.set(key, newValue)
+		// H9: route through the shared retryLocks so this increment cannot
+		// race against the `sendRetryRequest` path's update to the same key.
+		await incrementRetryAndGet(id, participant)
 	}
 
 	const sendMessagesAgain = async (
@@ -1489,7 +1596,13 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 		try {
 			await Promise.all([
-				receiptMutex.mutex(async () => {
+				// Per-chat receipt serialization (Stage 10): keyed on `remoteJid`
+				// so receipts for different chats process in parallel; same-chat
+				// receipts still serialize to preserve per-chat ordering.
+				// `remoteJid ?? '__no-chat__'` falls back to a sentinel so a
+				// receipt without a chat id (rare; defensive) doesn't try to
+				// acquire an empty-string key bucket.
+				receiptMutex.mutex(remoteJid ?? '__no-chat__', async () => {
 					const status = getStatusFromReceiptType(attrs.type)
 					if (
 						typeof status !== 'undefined' &&
@@ -1586,13 +1699,91 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 	}
 
+	/**
+	 * Meta AI replies (`<enc type="msmsg">`) are not Signal-encrypted: they are
+	 * sealed with a key derived from the `messageSecret` of the message we sent
+	 * the bot (WAWebBotMessageSecret). Without that parent we NACK 495 like WA
+	 * Web does when it has no secret; there is no retry receipt for msmsg.
+	 */
+	const handleBotMessage = async (node: BinaryNode, encNode: BinaryNode) => {
+		const metaNode = getBinaryNodeChild(node, 'meta')
+		const botNode = getBinaryNodeChild(node, 'bot')
+		let acked = false
+		const nack = async (reason: string, extra?: object) => {
+			logger.debug({ msgId: node.attrs.id, from: node.attrs.from, reason, ...extra }, 'could not decrypt msmsg')
+			acked = true
+			await sendMessageAck(node, NACK_REASONS.MissingMessageSecret)
+		}
+
+		const decryptAndUpsert = async () => {
+			if (!(encNode.content instanceof Uint8Array) || !metaNode?.attrs.target_id) {
+				return nack('invalid-envelope')
+			}
+
+			let decoded: ReturnType<typeof decodeMessageNode>
+			try {
+				decoded = decodeMessageNode(node, authState.creds.me!.id, authState.creds.me!.lid || '')
+			} catch (err) {
+				return nack('undecodable-stanza', { err })
+			}
+
+			const { fullMessage: msg, author } = decoded
+			await messageMutex.mutex(msg.key.remoteJid ?? '__no-chat__', async () => {
+				const result = await decryptMessageAddon(
+					{
+						key: msg.key,
+						bot: {
+							ciphertext: encNode.content as Uint8Array,
+							author,
+							targetId: metaNode.attrs.target_id!,
+							targetSenderJid: metaNode.attrs.target_sender_jid,
+							targetChatJid: metaNode.attrs.target_chat_jid,
+							editTargetId: botNode?.attrs.edit_target_id,
+							editType: botNode?.attrs.edit
+						}
+					},
+					{
+						me: { id: authState.creds.me!.id, lid: authState.creds.me!.lid },
+						getParent: makeAddonParentLookup(getMessage),
+						lidMapping: signalRepository.lidMapping,
+						logger
+					}
+				)
+				if (!result.ok) {
+					return nack(result.reason, { targetKey: result.targetKey, err: result.error })
+				}
+
+				if (result.kind !== 'botMessage') {
+					return nack('not-bot-message')
+				}
+
+				msg.message = result.message
+				acked = true
+				await sendReceipt(
+					msg.key.remoteJid!,
+					msg.key.participant!,
+					[msg.key.id!],
+					sendActiveReceipts ? undefined : 'inactive'
+				)
+				cleanMessage(msg, authState.creds.me!.id, authState.creds.me!.lid!)
+				await upsertMessage(msg, node.attrs.offline ? 'append' : 'notify')
+			})
+		}
+
+		try {
+			await decryptAndUpsert()
+		} catch (error) {
+			logger.error({ error, msgId: node.attrs.id }, 'error in handling msmsg')
+			if (!acked) {
+				await nack('unhandled-error').catch(ackErr => logger.error({ ackErr }, 'failed to ack msmsg after error'))
+			}
+		}
+	}
+
 	const handleMessage = async (node: BinaryNode) => {
 		const encNode = getBinaryNodeChild(node, 'enc')
-		// TODO: temporary fix for crashes and issues resulting of failed msmsg decryption
 		if (encNode?.attrs.type === 'msmsg') {
-			logger.debug({ key: node.attrs.key }, 'ignored msmsg')
-			await sendMessageAck(node, NACK_REASONS.MissingMessageSecret)
-			return
+			return handleBotMessage(node, encNode)
 		}
 
 		let acked = false
@@ -1608,20 +1799,43 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			const alt = msg.key.participantAlt || msg.key.remoteJidAlt
 			// store new mappings we didn't have before
 			if (!!alt) {
-				const altServer = jidDecode(alt)?.server
-				const primaryJid = msg.key.participant || msg.key.remoteJid!
-				if (altServer === 'lid') {
-					if (!(await signalRepository.lidMapping.getPNForLID(alt))) {
-						await signalRepository.lidMapping.storeLIDPNMappings([{ lid: alt, pn: primaryJid }])
-						await signalRepository.migrateSession(primaryJid, alt)
+				// H8 fix: serialize the look-up → store → migrate sequence per
+				// alt-jid. Concurrent inbound messages from the same participant
+				// would otherwise each observe a null mapping and each fire the
+				// migration.
+				await lidMigrationLocks.withLock({ namespace: 'lid-migration', id: alt }, async () => {
+					const altServer = jidDecode(alt)?.server
+					const primaryJid = msg.key.participant || msg.key.remoteJid!
+					// Skip the store + migrate ONLY when the existing mapping
+					// already matches the incoming `primaryJid`. A bare
+					// existence check would freeze a stale mapping forever:
+					// if a PN previously mapped to one LID and a new message
+					// arrives announcing a different LID, we must reconcile
+					// rather than silently ignore the update. Equality with
+					// the incoming side is the correct idempotency guard.
+					if (altServer === 'lid') {
+						const existingPn = await signalRepository.lidMapping.getPNForLID(alt)
+						if (existingPn !== primaryJid) {
+							await signalRepository.lidMapping.storeLIDPNMappings([{ lid: alt, pn: primaryJid }])
+							await signalRepository.migrateSession(primaryJid, alt)
+						}
+					} else {
+						const existingLid = await signalRepository.lidMapping.getLIDForPN(alt)
+						if (existingLid !== primaryJid) {
+							await signalRepository.lidMapping.storeLIDPNMappings([{ lid: primaryJid, pn: alt }])
+							await signalRepository.migrateSession(alt, primaryJid)
+						}
 					}
-				} else {
-					await signalRepository.lidMapping.storeLIDPNMappings([{ lid: primaryJid, pn: alt }])
-					await signalRepository.migrateSession(alt, primaryJid)
-				}
+				})
 			}
 
-			await messageMutex.mutex(async () => {
+			// Per-chat decrypt + side-effect serialization (Stage 10): keyed
+			// on the message's remoteJid so two different chats' inbound
+			// messages decrypt in parallel. Same-chat messages still
+			// serialize so the per-chat history append, receipt projection,
+			// and signal-layer state stay consistent.
+			const messageChatKey = msg.key?.remoteJid ?? '__no-chat__'
+			await messageMutex.mutex(messageChatKey, async () => {
 				await decrypt()
 
 				// Received messages must not go into the retry cache. It answers retry receipts by
@@ -1722,25 +1936,22 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						logger.debug('[handleMessage] Attempting retry request for failed decryption')
 
 						// WAWeb only retry-receipts here; server emits PreKeyLow if prekeys run low.
-						await retryMutex.mutex(async () => {
-							try {
-								if (!ws.isOpen) {
-									logger.debug({ node }, 'Connection closed, skipping retry')
-									return
-								}
+						// Stage 6: dropped the formerly-wrapping `retryMutex`. It was nested
+						// inside the outer `messageMutex.mutex(...)` (line ~1659) which already
+						// serializes the inbound pipeline, so an extra mutex over the same
+						// critical section gave no additional ordering guarantee.
+						await attemptRetryRequest(node)
 
-								const encNode = getBinaryNodeChild(node, 'enc')
-								await sendRetryRequest(node, !encNode)
-								if (retryRequestDelayMs) {
-									await delay(retryRequestDelayMs)
-								}
-							} catch (err) {
-								logger.error({ err }, 'Failed to send retry')
-							}
-
-							acked = true
+						acked = true
+						// Skip the ack if the socket is no longer open. Without
+						// this guard, `sendMessageAck` would throw a
+						// `Connection Closed` Boom inside the receive pipeline,
+						// surfacing as an unhandled rejection that interrupts
+						// downstream message handling. The server already moved
+						// on; missing an ack on a closed socket is benign.
+						if (ws.isOpen) {
 							await sendMessageAck(node, NACK_REASONS.UnhandledError)
-						})
+						}
 					}
 				} else {
 					if (messageRetryManager && msg.key.id) {
@@ -1809,13 +2020,15 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 			const callId = infoChild.attrs['call-id']!
 			const from = infoChild.attrs.from! || infoChild.attrs['call-creator']!
+			const creator = infoChild.attrs['call-creator'] || from
+			const creatorLidUser = isLidUser(creator) || isHostedLidUser(creator) ? jidDecode(creator)?.user : undefined
 
 			const call: WACallEvent = {
 				chatId: attrs.from!,
 				from,
 				callerPn: infoChild.attrs['caller_pn'],
 				id: callId,
-				date: new Date(+attrs.t! * 1000),
+				date: attrs.t === undefined ? new Date() : new Date(+attrs.t * 1000),
 				offline: !!attrs.offline,
 				status
 			}
@@ -1828,28 +2041,66 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				}
 			}
 
-			if (status === 'offer') {
-				call.isVideo = !!getBinaryNodeChild(infoChild, 'video')
-				call.isGroup = infoChild.attrs.type === 'group' || !!infoChild.attrs['group-jid']
-				call.groupJid = infoChild.attrs['group-jid']
-				await callOfferCache.set(call.id, call)
-			}
+			await callLocks.withLock({ namespace: 'call', id: callId }, async () => {
+				if (status === 'offer') {
+					call.isVideo = !!getBinaryNodeChild(infoChild, 'video')
+					call.isGroup = infoChild.attrs.type === 'group' || !!infoChild.attrs['group-jid']
+					call.groupJid = infoChild.attrs['group-jid']
+					await callOfferCache.set(call.id, call)
 
-			const existingCall = await callOfferCache.get<WACallEvent>(call.id)
+					const callerPnUser =
+						call.callerPn && (isPnUser(call.callerPn) || isHostedPnUser(call.callerPn))
+							? jidDecode(call.callerPn)?.user
+							: undefined
+					if (callerPnUser && creatorLidUser) {
+						// Mappings are stored per account, so a hosted device maps through its account LID.
+						// Store and migrate together, like a message envelope does, so a later LID-addressed
+						// message still finds the existing PN session. The migration is idempotent and runs on
+						// every offer, so a failed migration is retried even when the mapping already exists.
+						// It gets the device-qualified caller PN so that device's session is included.
+						const lid = `${creatorLidUser}@lid`
+						const pn = `${callerPnUser}${S_WHATSAPP_NET}`
+						const callerPn = call.callerPn!
+						await lidMigrationLocks
+							.withLock({ namespace: 'lid-migration', id: pn }, async () => {
+								const existingPn = await signalRepository.lidMapping.getPNForLID(lid)
+								if (jidDecode(existingPn ?? undefined)?.user !== callerPnUser) {
+									await signalRepository.lidMapping.storeLIDPNMappings([{ lid, pn }])
+								}
 
-			// use existing call info to populate this event
-			if (existingCall) {
-				call.isVideo = existingCall.isVideo
-				call.isGroup = existingCall.isGroup
-				call.callerPn = call.callerPn || existingCall.callerPn
-			}
+								await signalRepository.migrateSession(callerPn, lid)
+							})
+							.catch(err => logger.debug({ err }, 'failed to store call caller LID mapping'))
+					}
+				} else {
+					const existingCall = await callOfferCache.get<WACallEvent>(call.id)
+					if (existingCall) {
+						call.isVideo = existingCall.isVideo
+						call.isGroup = existingCall.isGroup
+						call.callerPn = call.callerPn || existingCall.callerPn
+						if (existingCall.groupJid) {
+							call.groupJid = existingCall.groupJid
+						}
+					}
 
-			// delete data once call has ended
-			if (status === 'reject' || status === 'accept' || status === 'timeout' || status === 'terminate') {
-				await callOfferCache.del(call.id)
-			}
+					if (!call.callerPn && creatorLidUser) {
+						const pn = await signalRepository.lidMapping.getPNForLID(`${creatorLidUser}@lid`).catch(err => {
+							logger.debug({ err }, 'failed to resolve call caller PN from LID')
+							return null
+						})
+						if (pn) {
+							call.callerPn = jidNormalizedUser(pn)
+						}
+					}
+				}
 
-			ev.emit('call', [call])
+				// WhatsApp can send a terminate after a timeout without repeating the offer metadata.
+				if (status === 'reject' || status === 'accept' || status === 'terminate') {
+					await callOfferCache.del(call.id)
+				}
+
+				ev.emit('call', [call])
+			})
 		} catch (error) {
 			logger.error({ error, node: binaryNodeToString(node) }, 'error in handling call')
 		} finally {
@@ -1857,8 +2108,23 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 	}
 
-	const handleBadAck = async ({ attrs }: BinaryNode) => {
-		const key: WAMessageKey = { remoteJid: attrs.from, fromMe: true, id: attrs.id }
+	const handleMessageAck = async (ack: BinaryNode) => {
+		const { attrs } = ack
+		const { from, id, server_id: serverId } = attrs
+		const isNewsletter = isJidNewsletter(from)
+		const ackKey = from && id ? messageAckKey(from, id) : undefined
+		const pending = ackKey ? pendingMessageAcks.get(ackKey) : undefined
+		const mutation = isNewsletter && (attrs.edit === '3' || attrs.edit === '8')
+		if ((isNewsletter ? !mutation : !attrs.edit) || pending?.mutation) {
+			pending?.finish(ack)
+		}
+
+		// Channel mutations reuse the post ID, but their ACK only completes the mutation.
+		if (mutation || pending?.mutation) {
+			return
+		}
+
+		const key: WAMessageKey = { remoteJid: from, fromMe: true, id }
 
 		// WARNING: REFRAIN FROM ENABLING THIS FOR NOW. IT WILL CAUSE A LOOP
 		// // current hypothesis is that if pash is sent in the ack
@@ -1941,30 +2207,14 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 					}
 				}
 			])
-		}
-	}
-
-	// WhatsApp can deliver actual status messages as top-level <status> stanzas.
-	// When an encrypted payload is present, use the exact same Signal decrypt,
-	// message decode, receipt and upsert pipeline as an ordinary <message>.
-	// This restores contacts' status@broadcast events for AutoStatus and also
-	// exposes encrypted group-status messages. Transport-only stanzas still
-	// receive a plain ACK so they do not remain pending on the server.
-	const handleStatus = async (node: BinaryNode) => {
-		try {
-			if (getBinaryNodeChild(node, 'enc')) {
-				logger.debug(
-					{ from: node.attrs.from, id: node.attrs.id, type: node.attrs.type },
-					'forwarding encrypted status stanza through message decrypt pipeline'
-				)
-				await handleMessage(node)
-				return
-			}
-
-			await sendMessageAck(node)
-		} catch (error: unknown) {
-			const statusError = error instanceof Error ? error : new Error(String(error))
-			onUnexpectedError(statusError, 'handling status stanza')
+		} else if (isNewsletter && ackKey && serverId) {
+			newsletterServerIds.set(ackKey, serverId)
+			ev.emit('messages.update', [
+				{
+					key,
+					update: { key: { ...key, server_id: serverId }, status: WAMessageStatus.SERVER_ACK }
+				}
+			])
 		}
 	}
 
@@ -1990,7 +2240,6 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			['call', handleCall],
 			['receipt', handleReceipt],
 			['notification', handleNotification],
-			['status', handleStatus]
 		]),
 		{
 			isWsOpen: () => ws.isOpen,
@@ -2048,11 +2297,14 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	ws.on('CB:notification', async (node: BinaryNode) => {
 		await processNode('notification', node, 'handling notification', handleNotification)
 	})
+	// WhatsApp delivers contacts' status updates as a <status> stanza shaped like a
+	// status@broadcast <message>. Until it is acked, the server stops delivering the
+	// offline backlog and every live message and receipt queued behind it.
 	ws.on('CB:status', async (node: BinaryNode) => {
-		await processNode('status', node, 'processing status stanza', handleStatus)
+		await processNode('message', node, 'processing status', handleMessage)
 	})
 	ws.on('CB:ack,class:message', (node: BinaryNode) => {
-		handleBadAck(node).catch(error => onUnexpectedError(error, 'handling bad ack'))
+		handleMessageAck(node).catch(error => onUnexpectedError(error, 'handling message ack'))
 	})
 
 	ev.on('call', async ([call]) => {
@@ -2124,6 +2376,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	})
 
 	registerSocketEndHandler(() => {
+		newsletterServerIds.clear()
 		if (!config.msgRetryCounterCache && msgRetryCache.close) {
 			msgRetryCache.close()
 		}
@@ -2133,6 +2386,9 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 
 		identityAssertDebounce.close()
+	})
+
+	registerConnectionEndHandler(() => {
 		sendActiveReceipts = false
 	})
 

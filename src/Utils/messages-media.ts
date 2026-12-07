@@ -1,5 +1,5 @@
 import { Boom } from '@hapi/boom'
-import { exec } from 'child_process'
+import { execFile } from 'child_process'
 import * as Crypto from 'crypto'
 import { once } from 'events'
 import { createReadStream, createWriteStream, promises as fs, WriteStream } from 'fs'
@@ -7,16 +7,10 @@ import type { Agent } from 'https'
 import type { IAudioMetadata } from 'music-metadata'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { proto } from 'protococktail'
 import { pipeline, Readable, Transform } from 'stream'
 import { URL } from 'url'
-import { proto } from '../../WAProto/index.js'
-import {
-	DEFAULT_ORIGIN,
-	MEDIA_HKDF_KEY_MAPPING,
-	MEDIA_PATH_MAP,
-	type MediaType,
-	NEWSLETTER_MEDIA_PATH_MAP
-} from '../Defaults'
+import { DEFAULT_ORIGIN, MEDIA_HKDF_KEY_MAPPING, MEDIA_PATH_MAP, type MediaType } from '../Defaults'
 import type {
 	BaileysEventMap,
 	DownloadableMessage,
@@ -34,23 +28,9 @@ import { type BinaryNode, getBinaryNodeChild, getBinaryNodeChildBuffer, jidNorma
 import { aesDecryptGCM, aesEncryptGCM, hkdf } from './crypto'
 import { generateMessageIDV2 } from './generics'
 import type { ILogger } from './logger'
+import { getImageProcessingLibrary } from './media-image'
 
 const getTmpFilesDirectory = () => tmpdir()
-
-const getImageProcessingLibrary = async () => {
-	//@ts-ignore
-	const [jimp, sharp] = await Promise.all([import('jimp').catch(() => {}), import('sharp').catch(() => {})])
-
-	if (sharp) {
-		return { sharp }
-	}
-
-	if (jimp) {
-		return { jimp }
-	}
-
-	throw new Boom('No image processing library available')
-}
 
 export const hkdfInfoKey = (type: MediaType) => {
 	const hkdfInfo = MEDIA_HKDF_KEY_MAPPING[type]
@@ -128,8 +108,21 @@ const extractVideoThumb = async (
 	size: { width: number; height: number }
 ) =>
 	new Promise<void>((resolve, reject) => {
-		const cmd = `ffmpeg -ss ${time} -i ${path} -y -vf scale=${size.width}:-1 -vframes 1 -f image2 ${destPath}`
-		exec(cmd, err => {
+		const args = [
+			'-ss',
+			time,
+			'-i',
+			path,
+			'-y',
+			'-vf',
+			`scale=${size.width}:-1`,
+			'-vframes',
+			'1',
+			'-f',
+			'image2',
+			destPath
+		]
+		execFile('ffmpeg', args, err => {
 			if (err) {
 				reject(err)
 			} else {
@@ -158,7 +151,7 @@ export const extractImageThumb = async (bufferOrFilePath: Readable | Buffer | st
 				height: dimensions.height
 			}
 		}
-	} else if ('jimp' in lib && typeof lib.jimp?.Jimp === 'object') {
+	} else if ('jimp' in lib && typeof lib.jimp?.Jimp === 'function') {
 		const jimp = await (lib.jimp.Jimp as any).read(bufferOrFilePath)
 		const dimensions = {
 			width: jimp.width,
@@ -400,7 +393,8 @@ export const getHttpStream = async (
 			redirect: isAllowedRedirect ? 'manual' : 'follow'
 		})
 		const location = response.headers.get('location')
-		if (!isAllowedRedirect || response.status < 300 || response.status >= 400 || !location) {
+		// only fetch's redirect statuses; a 304 with a Location is not a redirect
+		if (!isAllowedRedirect || ![301, 302, 303, 307, 308].includes(response.status) || !location) {
 			break
 		}
 
@@ -599,7 +593,7 @@ export const isWhatsAppMediaHost = (host: string) => {
  * on a WhatsApp media host, with no port and no credentials.
  * Message content is controlled by the sender, so anything else is ignored.
  */
-const parseTrustedMediaUrl = (url: string | null | undefined): URL | undefined => {
+const parseTrustedMediaUrl = (url: string | null | undefined, trustedHost?: string): URL | undefined => {
 	if (!url) return undefined
 	try {
 		const parsed = new URL(url)
@@ -608,7 +602,7 @@ const parseTrustedMediaUrl = (url: string | null | undefined): URL | undefined =
 			parsed.port ||
 			parsed.username ||
 			parsed.password ||
-			!isWhatsAppMediaHost(parsed.hostname)
+			(!isWhatsAppMediaHost(parsed.hostname) && parsed.host !== trustedHost)
 		) {
 			return undefined
 		}
@@ -626,7 +620,8 @@ export const downloadContentFromMessage = async (
 ) => {
 	// Host: explicit opt > WhatsApp media host parsed from `url` > DEF_MEDIA_HOST.
 	// `url` and `directPath` come from the sender, so neither may pick an arbitrary host.
-	const trustedUrl = parseTrustedMediaUrl(url)
+	// a host the caller passed explicitly (for example its own upload host) is trusted too
+	const trustedUrl = parseTrustedMediaUrl(url, opts.host)
 	let downloadUrl: string | undefined
 	if (directPath) {
 		downloadUrl = getUrlFromDirectPath(directPath, opts.host ?? trustedUrl?.host)
@@ -712,7 +707,10 @@ export const downloadEncryptedContent = async (
 	let remainingBytes = Buffer.from([])
 
 	let aes: Crypto.Decipher | undefined
-	const hmac = !startByte && !endByte && macKey ? Crypto.createHmac('sha256', macKey).update(iv) : undefined
+	// the MAC covers the whole file, so it can only be checked on a full download.
+	// A Range header the caller set itself also makes this a partial download.
+	const isPartial = Boolean(startByte || endByte || Object.keys(headers).some(name => name.toLowerCase() === 'range'))
+	const hmac = !isPartial && macKey ? Crypto.createHmac('sha256', macKey).update(iv) : undefined
 
 	const pushBytes = (bytes: Buffer, push: (bytes: Buffer) => void) => {
 		if (startByte || endByte) {
@@ -817,10 +815,10 @@ const isNodeRuntime = (): boolean => {
 type MediaUploadResult = {
 	url?: string
 	direct_path?: string
+	handle?: string
 	meta_hmac?: string
 	ts?: number
 	fbid?: number
-	handle?: string
 	thumbnail_info?: {
 		thumbnail_sha256?: string
 		thumbnail_direct_path?: string
@@ -967,6 +965,17 @@ const uploadMedia = async (params: UploadParams, logger?: ILogger): Promise<Medi
 	}
 }
 
+// Same mapping as WA Web (WAWebMmsMediaTypes): channel documents keep /mms/document.
+const NEWSLETTER_MEDIA_PATHS: Partial<Record<MediaType, string>> = {
+	audio: '/newsletter/newsletter-audio',
+	gif: '/newsletter/newsletter-gif',
+	image: '/newsletter/newsletter-image',
+	ptt: '/newsletter/newsletter-ptt',
+	ptv: '/newsletter/newsletter-ptv',
+	sticker: '/newsletter/newsletter-sticker',
+	video: '/newsletter/newsletter-video'
+}
+
 export const getWAUploadToServer = (
 	{ customUploadHosts, fetchAgent, logger, options }: SocketConfig,
 	refreshMediaConn: (force: boolean) => Promise<MediaConnInfo>
@@ -975,19 +984,9 @@ export const getWAUploadToServer = (
 		// send a query JSON to obtain the url & auth token to upload our media
 		let uploadInfo = await refreshMediaConn(false)
 
-		let urls:
-			| {
-					mediaUrl: string
-					directPath: string
-					meta_hmac?: string
-					ts?: number
-					fbid?: number
-					thumbnailDirectPath?: string
-					thumbnailSha256?: string
-					handle?: string
-			  }
-			| undefined
+		let urls: Awaited<ReturnType<WAMediaUploadFunction>> | undefined
 		const hosts = [...customUploadHosts, ...uploadInfo.hosts]
+		const mediaPath = (newsletter ? NEWSLETTER_MEDIA_PATHS[mediaType] : undefined) ?? MEDIA_PATH_MAP[mediaType]
 
 		fileEncSha256B64 = encodeBase64EncodedStringForUpload(fileEncSha256B64)
 
@@ -1008,9 +1007,6 @@ export const getWAUploadToServer = (
 			logger.debug(`uploading to "${hostname}"`)
 
 			const auth = encodeURIComponent(uploadInfo.auth)
-			const mediaPath = (newsletter ? NEWSLETTER_MEDIA_PATH_MAP[mediaType] : undefined) || MEDIA_PATH_MAP[mediaType]
-			// Newsletter uploads use the same query as normal uploads: the
-			// reference client (whatsmeow) sends no extra params here.
 			const url = `https://${hostname}${mediaPath}/${fileEncSha256B64}?auth=${auth}&token=${fileEncSha256B64}`
 
 			let result: MediaUploadResult | undefined
@@ -1035,7 +1031,7 @@ export const getWAUploadToServer = (
 						ts: result.ts,
 						thumbnailDirectPath: result.thumbnail_info?.thumbnail_direct_path,
 						thumbnailSha256: result.thumbnail_info?.thumbnail_sha256,
-						handle: result.handle
+						...(typeof result.handle === 'string' && result.handle ? { handle: result.handle } : {})
 					}
 					break
 				} else {
@@ -1057,48 +1053,6 @@ export const getWAUploadToServer = (
 
 		return urls
 	}
-}
-
-// Newsletter media handles: a newsletter upload returns a `handle` that the
-// server expects as the `media_id` attribute on the <message> stanza. Without
-// it the post appears but the media never plays (whatsmeow passes it as
-// SendRequestExtra.MediaHandle). prepareWAMessageMedia records the handle
-// keyed by directPath; relayMessage reads it back when sending the stanza.
-// Entries expire after 10 minutes so a failed send cannot leak memory.
-const NEWSLETTER_MEDIA_HANDLE_TTL_MS = 10 * 60 * 1000
-const NEWSLETTER_MEDIA_HANDLE_MAX = 100
-const newsletterMediaHandles = new Map<string, { handle: string; at: number }>()
-
-export const setNewsletterMediaHandle = (directPath: string, handle: string) => {
-	const now = Date.now()
-	for (const [key, value] of newsletterMediaHandles) {
-		if (now - value.at > NEWSLETTER_MEDIA_HANDLE_TTL_MS) {
-			newsletterMediaHandles.delete(key)
-		}
-	}
-
-	if (newsletterMediaHandles.size >= NEWSLETTER_MEDIA_HANDLE_MAX) {
-		const oldest = newsletterMediaHandles.keys().next().value
-		if (oldest) {
-			newsletterMediaHandles.delete(oldest)
-		}
-	}
-
-	newsletterMediaHandles.set(directPath, { handle, at: now })
-}
-
-export const getNewsletterMediaHandle = (directPath: string): string | undefined => {
-	const entry = newsletterMediaHandles.get(directPath)
-	if (!entry) {
-		return undefined
-	}
-
-	if (Date.now() - entry.at > NEWSLETTER_MEDIA_HANDLE_TTL_MS) {
-		newsletterMediaHandles.delete(directPath)
-		return undefined
-	}
-
-	return entry.handle
 }
 
 const getMediaRetryKey = (mediaKey: Buffer | Uint8Array) => {
@@ -1194,6 +1148,7 @@ export const decryptMediaRetryData = (
 }
 
 export const getStatusCodeForMediaRetry = (code: number) =>
+	// eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion -- the cast is required at runtime; eslint disagrees with tsc here
 	MEDIA_RETRY_STATUS_MAP[code as proto.MediaRetryNotification.ResultType]
 
 const MEDIA_RETRY_STATUS_MAP = {

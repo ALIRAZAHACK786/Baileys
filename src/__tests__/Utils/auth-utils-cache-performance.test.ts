@@ -34,32 +34,29 @@ describe('makeCacheableSignalKeyStore batch IO', () => {
 		expect(cache.set).toHaveBeenCalledTimes(3)
 	})
 
-	it('writes a cache batch concurrently before persisting the backing store', async () => {
-		let active = 0
-		let maxActive = 0
-		let completedWrites = 0
+	it('persists the backing store before updating the cache', async () => {
+		// Upstream 7.1.1 changed the write order deliberately (H6 fix): the durable
+		// store write completes first, and only then are the cache slots updated, so
+		// a later read can never return an uncommitted value. Cache writes are
+		// sequential inside the per-record lock, not a concurrent batch.
+		let cacheWrites = 0
 		const cache = {
 			get: jest.fn(async () => undefined),
 			set: jest.fn(async () => {
-				active++
-				maxActive = Math.max(maxActive, active)
-				await Promise.resolve()
-				active--
-				completedWrites++
+				cacheWrites++
 			}),
 			flushAll: jest.fn(async () => undefined)
 		}
 		const store = {
 			get: jest.fn(async () => ({})),
 			set: jest.fn(async () => {
-				expect(completedWrites).toBe(3)
+				expect(cacheWrites).toBe(0)
 			})
 		}
 
 		const keyStore = makeCacheableSignalKeyStore(store as any, undefined, cache as any)
 		await keyStore.set({ session: { one: { id: 'one' }, two: { id: 'two' }, three: { id: 'three' } } } as any)
 
-		expect(maxActive).toBe(3)
 		expect(cache.set).toHaveBeenCalledTimes(3)
 		expect(store.set).toHaveBeenCalledTimes(1)
 	})

@@ -1,8 +1,8 @@
 import { Boom } from '@hapi/boom'
 import { randomBytes } from 'crypto'
 import { promises as fs } from 'fs'
+import { proto } from 'protococktail'
 import { type Transform } from 'stream'
-import { proto } from '../../WAProto/index.js'
 import {
 	CALL_AUDIO_PREFIX,
 	CALL_VIDEO_PREFIX,
@@ -21,6 +21,7 @@ import type {
 	MessageUserReceipt,
 	MessageWithContextInfo,
 	WAMediaUpload,
+	WAMediaUploadFunction,
 	WAMessage,
 	WAMessageContent,
 	WAMessageKey,
@@ -38,9 +39,9 @@ import {
 	getAudioDuration,
 	getAudioWaveform,
 	getRawMediaUploadData,
-	setNewsletterMediaHandle,
 	type MediaDownloadOptions
 } from './messages-media'
+import { registerNewsletterMediaHandle } from './newsletter-media'
 import { shouldIncludeReportingToken } from './reporting-utils'
 
 type ExtractByKey<T, K extends PropertyKey> = T extends Record<K, any> ? T : never
@@ -144,8 +145,10 @@ export const prepareWAMessageMedia = async (
 		media: (message as any)[mediaType]
 	}
 	delete (uploadData as any)[mediaType]
-	// check if cacheable + generate cache key
+	const isNewsletter = !!options.jid && isJidNewsletter(options.jid)
+	// The protobuf cache holds encrypted chat media and cannot carry a newsletter upload handle.
 	const cacheableKey =
+		!isNewsletter &&
 		typeof uploadData.media === 'object' &&
 		'url' in uploadData.media &&
 		!!uploadData.media.url &&
@@ -174,7 +177,6 @@ export const prepareWAMessageMedia = async (
 		}
 	}
 
-	const isNewsletter = !!options.jid && isJidNewsletter(options.jid)
 	if (isNewsletter) {
 		logger?.info({ key: cacheableKey }, 'Preparing raw media for newsletter')
 		// Newsletter media is NOT encrypted: the official client uploads raw
@@ -182,9 +184,10 @@ export const prepareWAMessageMedia = async (
 		// mediaKey or fileEncSha256 (whatsmeow UploadNewsletter). The upload
 		// response carries a `handle` that must be sent as the `media_id`
 		// attribute on the <message> stanza — without it the post appears
-		// but the media never plays. The handle is recorded keyed by
-		// directPath for relayMessage to pick up; duration / waveform /
-		// thumbnail are computed from the raw file like the normal path does.
+		// but the media never plays. The handle is registered on the media
+		// payload object (Utils/newsletter-media) for relayMessage to pick
+		// up; duration / waveform / thumbnail are computed from the raw
+		// file like the normal path does.
 		const requiresDurationComputation = mediaType === 'audio' && typeof uploadData.seconds === 'undefined'
 		const requiresThumbnailComputation =
 			(mediaType === 'image' || mediaType === 'video') && typeof uploadData['jpegThumbnail'] === 'undefined'
@@ -197,15 +200,23 @@ export const prepareWAMessageMedia = async (
 			logger
 		)
 
+		let uploadType = mediaType
+		if (mediaType === 'video') {
+			uploadType = uploadData.ptv ? 'ptv' : uploadData.gifPlayback ? 'gif' : 'video'
+		} else if (mediaType === 'audio' && uploadData.ptt) {
+			uploadType = 'ptt'
+		}
+
 		const fileSha256B64 = fileSha256.toString('base64')
 		let mediaUrl: string | undefined
 		let directPath: string | undefined
 		let thumbnailDirectPath: string | undefined
 		let thumbnailSha256: string | undefined
+		let handle: string | undefined
 		try {
 			const result = await options.upload(filePath, {
 				fileEncSha256B64: fileSha256B64,
-				mediaType,
+				mediaType: uploadType,
 				timeoutMs: options.mediaUploadTimeoutMs,
 				newsletter: true
 			})
@@ -213,9 +224,8 @@ export const prepareWAMessageMedia = async (
 			directPath = result.directPath
 			thumbnailDirectPath = result.thumbnailDirectPath
 			thumbnailSha256 = result.thumbnailSha256
-			if (result.handle && directPath) {
-				setNewsletterMediaHandle(directPath, result.handle)
-			} else {
+			handle = result.handle
+			if (!handle) {
 				logger?.warn({ mediaType, cacheableKey }, 'newsletter upload returned no media handle')
 			}
 
@@ -257,16 +267,12 @@ export const prepareWAMessageMedia = async (
 				logger?.warn({ trace: (error as Error).stack }, 'failed to obtain extra info')
 			}
 		} finally {
-			try {
-				await fs.unlink(filePath)
-			} catch {
-				// ignore
-			}
+			await fs.unlink(filePath).catch(err => logger?.warn({ err }, 'failed to remove temporary newsletter media'))
 		}
 
 		const obj = WAProto.Message.fromObject({
 			// todo: add more support here
-			[`${mediaType}Message`]: (MessageTypeProto as any)[mediaType].fromObject({
+			[`${mediaType}Message`]: MessageTypeProto[mediaType as keyof typeof MessageTypeProto].fromObject({
 				url: mediaUrl?.startsWith('http') ? mediaUrl : undefined,
 				directPath,
 				fileSha256,
@@ -287,9 +293,12 @@ export const prepareWAMessageMedia = async (
 			obj.stickerMessage.stickerSentTs = Date.now()
 		}
 
-		if (cacheableKey) {
-			logger?.debug({ cacheableKey }, 'set cache')
-			await options.mediaCache!.set(cacheableKey, WAProto.Message.encode(obj).finish())
+		if (handle) {
+			const key = getContentType(obj)
+			const payload = key && obj[key]
+			if (payload && typeof payload === 'object') {
+				registerNewsletterMediaHandle(payload, handle)
+			}
 		}
 
 		return obj
@@ -383,7 +392,7 @@ export const prepareWAMessageMedia = async (
 			mediaKeyTimestamp: unixTimestampSeconds(),
 			...uploadData,
 			media: undefined
-		} as any)
+		})
 	})
 
 	if (uploadData.ptv) {
@@ -588,7 +597,7 @@ export const generateWAMessageContent = async (
 				}
 				break
 		}
-	} else if (hasOptionalProperty(message, 'ptv') && message.ptv) {
+	} else if (hasOptionalProperty(message, 'ptv') && message.ptv && !(options.jid && isJidNewsletter(options.jid))) {
 		const { videoMessage } = await prepareWAMessageMedia({ video: message.video }, options)
 		m.ptvMessage = videoMessage
 	} else if (hasNonNullishProperty(message, 'product')) {
@@ -643,18 +652,37 @@ export const generateWAMessageContent = async (
 			messageSecret: message.poll.messageSecret || randomBytes(32)
 		}
 
-		const pollCreationMessage = {
+		const { contentType, optionImageHashes } = message.poll
+		if (
+			(contentType === 'IMAGE' || optionImageHashes) &&
+			(contentType !== 'IMAGE' ||
+				optionImageHashes?.length !== message.poll.values.length ||
+				message.poll.values.some((_, index) => optionImageHashes[index]?.length !== 32))
+		) {
+			throw new Boom('Provide one SHA-256 image digest per image poll option', { statusCode: 400 })
+		}
+
+		const pollCreationMessage: proto.Message.IPollCreationMessage = {
 			name: message.poll.name,
 			selectableOptionsCount: message.poll.selectableCount,
-			options: message.poll.values.map(optionName => ({ optionName }))
+			pollContentType: contentType && proto.Message.PollContentType[contentType],
+			options: message.poll.values.map((optionName, index) => {
+				const imageHash = optionImageHashes?.[index]
+				if (!imageHash) return { optionName }
+
+				// WhatsApp matches the option against the child's fileSha256 using this hash.
+				const nameHash = sha256(Buffer.from(optionName)).toString('hex')
+				const optionHash = sha256(Buffer.from(nameHash + Buffer.from(imageHash).toString('base64'))).toString('hex')
+				return { optionName, optionHash }
+			})
 		}
 
 		if (message.poll.toAnnouncementGroup) {
 			// poll v2 is for community announcement groups (single select and multiple)
 			m.pollCreationMessageV2 = pollCreationMessage
 		} else {
-			if (message.poll.selectableCount === 1) {
-				//poll v3 is for single select polls
+			if (message.poll.selectableCount === 1 || contentType === 'IMAGE') {
+				// WA Web uses v3 for single-select and image polls.
 				m.pollCreationMessageV3 = pollCreationMessage
 			} else {
 				// poll for multiple choice polls
@@ -896,6 +924,7 @@ export const normalizeMessageContent = (content: WAMessageContent | null | undef
 			message?.viewOnceMessageV2Extension ||
 			message?.editedMessage ||
 			message?.associatedChildMessage ||
+			message?.pollCreationOptionImageMessage ||
 			message?.groupStatusMessage ||
 			message?.groupStatusMessageV2
 		)

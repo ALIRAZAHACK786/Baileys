@@ -1,13 +1,15 @@
+import { proto } from 'protococktail'
 import type { Readable } from 'stream'
 import type { URL } from 'url'
-import { proto } from '../../WAProto/index.js'
 import type { MediaType } from '../Defaults'
 import type { BinaryNode } from '../WABinary'
 import type { GroupMetadata } from './GroupMetadata'
+import type { WAMessageAssociationType } from './MessageAssociation'
 import type { CacheStore } from './Socket'
 
 // export the WAMessage Prototypes
 export { proto as WAProto }
+export type { WAMessageAssociationType } from './MessageAssociation'
 export type WAMessage = proto.IWebMessageInfo & {
 	key: WAMessageKey
 	messageStubParameters?: any
@@ -144,6 +146,14 @@ export type PollMessageOptions = {
 	name: string
 	selectableCount?: number
 	values: string[]
+	/**
+	 * Poll option type. Defaults to text options.
+	 * `'IMAGE'` makes an image poll: pass `optionImageHashes`, then send each option image
+	 * with a `MEDIA_POLL` association to the poll.
+	 */
+	contentType?: 'TEXT' | 'IMAGE'
+	/** Required when `contentType` is `'IMAGE'`. SHA-256 digest of each option image, in the same order as values. WhatsApp Web uses these to match the images to their options. */
+	optionImageHashes?: Uint8Array[]
 	/** 32 byte message secret to encrypt poll selections */
 	messageSecret?: Uint8Array
 	toAnnouncementGroup?: boolean
@@ -175,6 +185,11 @@ type SharePhoneNumber = {
 
 type RequestPhoneNumber = {
 	requestPhoneNumber: boolean
+}
+
+type AssociableMessage = {
+	/** Link this message to a previously sent message by passing that message or its key. */
+	association?: { type: WAMessageAssociationType; parent: WAMessageKey | WAMessage }
 }
 
 export type AnyMediaMessageContent = (
@@ -212,8 +227,9 @@ export type AnyMediaMessageContent = (
 			fileName?: string
 			caption?: string
 	  } & Contextable)
-) & { mimetype?: string } & Editable & {
-		/** key of the parent albumMessage to associate this media with */
+) & { mimetype?: string } & Editable &
+	AssociableMessage & {
+		/** @deprecated Use `association: { type: 'MEDIA_ALBUM', parent: albumParentKey }` instead. */
 		albumParentKey?: WAMessageKey
 		/** key of the status message this reaction is associated with */
 		statusReactionParentKey?: WAMessageKey
@@ -292,14 +308,15 @@ export type AnyRegularMessageContent = (
 	| SharePhoneNumber
 	| RequestPhoneNumber
 ) &
-	ViewOnce
+	ViewOnce &
+	AssociableMessage
 
 export type AnyMessageContent =
 	| AnyRegularMessageContent
-	| {
+	| ({
 			forward: WAMessage
 			force?: boolean
-	  }
+	  } & AssociableMessage)
 	| {
 			/** Delete your message or anyone's message in a group (admin required) */
 			delete: WAMessageKey
@@ -318,6 +335,8 @@ type MinimalRelayOptions = {
 	messageId?: string
 	/** should we use group metadata cache, or fetch afresh from the server; default assumed to be "true" */
 	useCachedGroupMetadata?: boolean
+	/** Mark a newsletter post as subscriber-only. Omit for ordinary posts. */
+	newsletterSubscriberOnly?: boolean
 }
 
 export type MessageRelayOptions = MinimalRelayOptions & {

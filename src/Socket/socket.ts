@@ -1,8 +1,8 @@
 import { Boom } from '@hapi/boom'
 import { randomBytes } from 'crypto'
+import { proto } from 'protococktail'
 import { URL } from 'url'
 import { promisify } from 'util'
-import { proto } from '../../WAProto/index.js'
 import {
 	DEF_CALLBACK_PREFIX,
 	DEF_TAG_PREFIX,
@@ -14,12 +14,17 @@ import {
 	UPLOAD_TIMEOUT
 } from '../Defaults'
 import {
+	type AuthenticationCreds,
+	type DisconnectInitiator,
 	type LIDMapping,
+	type MediaConnInfo,
 	type NewChatMessageCapInfo,
 	QueryIds,
 	ReachoutTimelockEnforcementType,
 	type ReachoutTimelockState,
-	type SocketConfig
+	type ReconnectPolicy,
+	type SocketConfig,
+	type SocketStatus
 } from '../Types'
 import { DisconnectReason, XWAPaths } from '../Types'
 import {
@@ -30,6 +35,8 @@ import {
 	bytesToCrockford,
 	configureSuccessfulPairing,
 	Curve,
+	DEF_MEDIA_HOST,
+	defaultReconnectPolicy,
 	derivePairingCodeKey,
 	generateLoginNode,
 	generateMdTagPrefix,
@@ -44,6 +51,7 @@ import {
 	signedKeyPair,
 	xmppSignedPreKey
 } from '../Utils'
+import { makeMutex } from '../Utils/make-mutex'
 import {
 	assertNodeErrorFree,
 	type BinaryNode,
@@ -123,20 +131,38 @@ export const makeSocket = (config: SocketConfig) => {
 		url.searchParams.append('ED', authState.creds.routingInfo.toString('base64url'))
 	}
 
-	/** ephemeral key pair used to encrypt/decrypt communication. Unique for each connection */
-	const ephemeralKeyPair = Curve.generateKeyPair()
-	/** WA noise protocol wrapper */
-	const noise = makeNoiseHandler({
-		keyPair: ephemeralKeyPair,
-		NOISE_HEADER: NOISE_WA_HEADER,
-		logger,
-		routingInfo: authState?.creds?.routingInfo,
-		certificateRoot: config.noiseCertificateRoot
-	})
+	/**
+	 * `true` (the default): connect now, and destroy the socket when the connection ends.
+	 * `false`: the socket owns its connection; see `connect()`, `disconnect()`, `destroy()`.
+	 */
+	const autoConnect = config.autoConnect !== false
+	const reconnectPolicy: ReconnectPolicy | undefined =
+		config.reconnect === false
+			? undefined
+			: typeof config.reconnect === 'function'
+				? config.reconnect
+				: defaultReconnectPolicy
+	if (autoConnect && config.reconnect !== undefined) {
+		logger.warn('the reconnect option only applies to sockets created with autoConnect: false; ignoring it')
+	}
+
+	const makeConnectionNoise = () => {
+		/** ephemeral key pair used to encrypt/decrypt communication. Unique for each connection */
+		const keyPair = Curve.generateKeyPair()
+		/** WA noise protocol wrapper */
+		const handler = makeNoiseHandler({
+			keyPair,
+			NOISE_HEADER: NOISE_WA_HEADER,
+			logger,
+			routingInfo: authState?.creds?.routingInfo,
+			certificateRoot: config.noiseCertificateRoot
+		})
+		return { keyPair, handler }
+	}
+
+	let { keyPair: ephemeralKeyPair, handler: noise } = makeConnectionNoise()
 
 	const ws = new WebSocketClient(url, config)
-
-	ws.connect()
 
 	const sendPromise = promisify(ws.send)
 	/** send a raw buffer */
@@ -167,16 +193,53 @@ export const makeSocket = (config: SocketConfig) => {
 	}
 
 	/**
-	 * Wait for a message with a certain tag to be received
-	 * @param msgId the message tag to await
-	 * @param timeoutMs timeout after which the promise will reject
+	 * Tracks the message tags currently awaiting a server response. Used to
+	 * detect — and warn about — duplicate stanzas the server stutter-sends for
+	 * the same tag (M9). The Set is cleared in `waitForMessage`'s finally block.
 	 */
-	const waitForMessage = async <T>(msgId: string, timeoutMs = defaultQueryTimeoutMs) => {
+	const inFlightQueryTags = new Set<string>()
+
+	/**
+	 * Wait for a message with a certain tag to be received.
+	 *
+	 * Stage 8 (M9): on timeout this now throws a typed `QueryTimeoutError`
+	 * instead of resolving `undefined`. The previous behavior let downstream
+	 * `if (result && 'tag' in result)` checks fall through, masking timeouts
+	 * as "missing tag" or "TypeError on result.tag" depending on the caller.
+	 */
+	const waitForMessage = async <T>(msgId: string, timeoutMs = defaultQueryTimeoutMs): Promise<T> => {
+		if (inFlightQueryTags.has(msgId)) {
+			// Should not happen under normal use — `query` auto-generates ids
+			// — but a caller that hand-rolls a tag could collide. The
+			// previous behavior just logged a warning and registered the
+			// second listener anyway, meaning the original waiter could see
+			// its response stolen by the second registration's stanza
+			// handler (or vice versa). Throw instead so the second caller
+			// learns immediately and can choose a different tag; callers
+			// can branch on `err.output.statusCode === 409`.
+			throw new Boom('duplicate in-flight query tag', {
+				statusCode: 409,
+				data: { msgId }
+			})
+		}
+
+		inFlightQueryTags.add(msgId)
+
 		let onRecv: ((data: T) => void) | undefined
 		let onErr: ((err: Error) => void) | undefined
+		let resolvedOnce = false
 		try {
 			const result = await promiseTimeout<T>(timeoutMs, (resolve, reject) => {
 				onRecv = data => {
+					if (resolvedOnce) {
+						// Server emitted a second stanza for the same tag.
+						// Surface it so operators can investigate; the first
+						// response has already been delivered to the caller.
+						logger?.warn?.({ msgId }, 'duplicate response for in-flight query tag (later response dropped)')
+						return
+					}
+
+					resolvedOnce = true
 					resolve(data)
 				}
 
@@ -197,14 +260,17 @@ export const makeSocket = (config: SocketConfig) => {
 			})
 			return result
 		} catch (error) {
-			// Catch timeout and return undefined instead of throwing
 			if (error instanceof Boom && error.output?.statusCode === DisconnectReason.timedOut) {
 				logger?.warn?.({ msgId }, 'timed out waiting for message')
-				return undefined
+				throw new Boom(`Timed out waiting for response to query ${msgId}`, {
+					statusCode: DisconnectReason.timedOut,
+					data: { msgId, timeoutMs }
+				})
 			}
 
 			throw error
 		} finally {
+			inFlightQueryTags.delete(msgId)
 			if (onRecv) ws.off(`TAG:${msgId}`, onRecv)
 			if (onErr) {
 				ws.off('close', onErr)
@@ -234,6 +300,85 @@ export const makeSocket = (config: SocketConfig) => {
 
 		return result
 	}
+
+	// --- media_conn machinery ---
+	//
+	// `mediaHost` is the per-socket CDN hostname WhatsApp returned in the
+	// most recent `media_conn` IQ. Lives on the BASE socket so every
+	// layer above (chats.ts app-state sync, messages-send.ts uploads,
+	// process-message.ts history sync) can route their downloads /
+	// uploads through the correct shard for this connection. Pre-Stage-11
+	// it lived in messages-send.ts which made it invisible to chats.ts
+	// (lower in the layering) — app-state external-blob downloads kept
+	// hitting `mmg.whatsapp.net` even when the socket was assigned a
+	// different host, producing 400s under `extractSyncdPatches`.
+	let mediaConn: Promise<MediaConnInfo> | undefined
+	let mediaHost: string = DEF_MEDIA_HOST
+	const mediaConnMutex = makeMutex()
+
+	/**
+	 * Safely await the cached `mediaConn`. A previously-stored rejected
+	 * promise would otherwise rethrow forever and poison every caller;
+	 * we catch, clear the slot, and let the caller fall through to a
+	 * fresh fetch.
+	 */
+	const safeAwaitMediaConn = async (): Promise<MediaConnInfo | undefined> => {
+		if (!mediaConn) return undefined
+		try {
+			return await mediaConn
+		} catch (err) {
+			logger.warn?.({ err }, 'previous media_conn fetch failed, will retry')
+			mediaConn = undefined
+			return undefined
+		}
+	}
+
+	const refreshMediaConn = async (forceGet = false): Promise<MediaConnInfo> => {
+		const cached = await safeAwaitMediaConn()
+		if (cached && !forceGet && new Date().getTime() - cached.fetchDate.getTime() <= cached.ttl * 1000) {
+			return cached
+		}
+
+		return mediaConnMutex.mutex(async () => {
+			// Re-check inside the lock: another caller may have refreshed.
+			const after = await safeAwaitMediaConn()
+			if (after && !forceGet && new Date().getTime() - after.fetchDate.getTime() <= after.ttl * 1000) {
+				return after
+			}
+
+			mediaConn = (async () => {
+				const result = await query({
+					tag: 'iq',
+					attrs: {
+						type: 'set',
+						xmlns: 'w:m',
+						to: S_WHATSAPP_NET
+					},
+					content: [{ tag: 'media_conn', attrs: {} }]
+				})
+				const mediaConnNode = getBinaryNodeChild(result, 'media_conn')!
+				const node: MediaConnInfo = {
+					hosts: getBinaryNodeChildren(mediaConnNode, 'host').map(({ attrs }) => ({
+						hostname: attrs.hostname!,
+						maxContentLengthBytes: +attrs.maxContentLengthBytes!
+					})),
+					auth: mediaConnNode.attrs.auth!,
+					ttl: +mediaConnNode.attrs.ttl!,
+					fetchDate: new Date()
+				}
+				logger.debug('fetched media conn')
+				if (node.hosts[0]) {
+					mediaHost = node.hosts[0].hostname
+				}
+
+				return node
+			})()
+
+			return mediaConn
+		})
+	}
+
+	const getMediaHost = () => mediaHost
 
 	// Validate current key-bundle on server; on failure, trigger pre-key upload and rethrow
 	const digestKeyBundle = async (): Promise<void> => {
@@ -387,11 +532,23 @@ export const makeSocket = (config: SocketConfig) => {
 	const keys = addTransactionCapability(authState.keys, logger, transactionOpts)
 	const signalRepository = makeSignalRepository({ creds, keys }, logger, pnFromLIDUSync)
 
-	let lastDateRecv: Date
+	let lastDateRecv: Date | undefined
 	let epoch = 1
 	let keepAliveReq: NodeJS.Timeout
 	let qrTimer: NodeJS.Timeout
-	let closed = false
+	/** true once the current connection has ended (or before the first one starts) */
+	let closed = !autoConnect
+	let status: SocketStatus = 'idle'
+	/** set by `disconnect()` / `destroy()`: do not reconnect until `connect()` is called again */
+	let stopReconnecting = false
+	let reconnectAttempt = 0
+	let reconnectTimer: NodeJS.Timeout | undefined
+	/** settles the promise `connect()` returned */
+	let pendingConnect: { promise: Promise<void>; resolve: () => void; reject: (err: Error) => void } | undefined
+	/** resolves when the connection that is closing has finished closing */
+	let closingPromise: Promise<void> | undefined
+	/** set once `end()` or `destroy()` starts */
+	let destroying = false
 
 	// The raw WebSocket "open" event fires before the WhatsApp Noise handshake
 	// has completed. Pairing-code IQs must not be encrypted/sent until finishInit().
@@ -405,7 +562,14 @@ export const makeSocket = (config: SocketConfig) => {
 	// unhandled rejection while preserving the rejection for later awaiters.
 	connectionReady.catch(() => {})
 
+	/** run when a connection ends; the socket may connect again */
+	const connectionEndHandlers: Array<(error: Error | undefined) => void | Promise<void>> = []
+	/** run once, when the socket is destroyed */
 	const socketEndHandlers: Array<(error: Error | undefined) => void | Promise<void>> = []
+	// the media_conn host belongs to one connection
+	connectionEndHandlers.push(() => {
+		mediaConn = undefined
+	})
 
 	/** log & process any unexpected errors */
 	const onUnexpectedError = (err: Error | Boom, msg: string) => {
@@ -511,26 +675,54 @@ export const makeSocket = (config: SocketConfig) => {
 			return
 		}
 
+		// Generate ONCE (outside the retry loop): pre-keys are persisted to
+		// the store, and `nextPreKeyId` advances so a parallel call doesn't
+		// reuse the id range. `firstUnuploadedPreKeyId` is HELD BACK in
+		// `commitUpdate` and only emitted after the server confirms — so a
+		// permanent upload failure leaves the local store carrying the
+		// generated keys ready for the next attempt (instead of marking
+		// them as "uploaded" prematurely and orphaning them).
+		let pendingNode: BinaryNode | undefined
+		let pendingCommit: Partial<AuthenticationCreds> | undefined
+
 		const uploadLogic = async (retryCount: number): Promise<void> => {
 			logger.info({ count, retryCount }, 'uploading pre-keys')
 
-			// Generate and save pre-keys atomically (prevents ID collisions on retry)
-			const node = await keys.transaction(async () => {
-				logger.debug({ requestedCount: count }, 'generating pre-keys with requested count')
-				const { update, node } = await getNextPreKeysNode({ creds, keys }, count)
-				// Update credentials immediately to prevent duplicate IDs on retry
-				ev.emit('creds.update', update)
-				return node
-			}, creds?.me?.id || 'upload-pre-keys')
+			if (!pendingNode) {
+				const generated = await keys.transaction(async () => {
+					logger.debug({ requestedCount: count }, 'generating pre-keys with requested count')
+					const { allocUpdate, commitUpdate, node } = await getNextPreKeysNode({ creds, keys }, count)
+					// Allocation half: commit immediately so parallel generation
+					// never collides on the same id range.
+					ev.emit('creds.update', allocUpdate)
+					return { node, commitUpdate }
+				}, creds?.me?.id || 'upload-pre-keys')
+				pendingNode = generated.node
+				pendingCommit = generated.commitUpdate
+			}
 
-			// Upload to server (outside transaction, can fail without affecting local keys)
+			// Bail out before the network call if the socket is gone — the
+			// next reconnect will run uploadPreKeysToServerIfRequired and
+			// retry naturally.
+			if (!ws.isOpen) {
+				throw new Boom('socket closed mid-upload, deferring to reconnect', {
+					statusCode: DisconnectReason.connectionClosed
+				})
+			}
+
 			try {
-				await query(node)
+				await query(pendingNode)
 				logger.info({ count }, 'uploaded pre-keys successfully')
+				// Commit half: advance firstUnuploadedPreKeyId NOW that the
+				// server has the keys.
+				if (pendingCommit) ev.emit('creds.update', pendingCommit)
 			} catch (uploadError) {
 				logger.error({ uploadError: (uploadError as Error).toString(), count }, 'Failed to upload pre-keys to server')
 
 				// Recurse into uploadLogic; calling uploadPreKeys would await its own in-flight promise.
+				// `pendingNode` + `pendingCommit` are preserved so the retry
+				// uses the SAME node (same key range) — the keys are already
+				// in the store; the server just hasn't acknowledged them.
 				if (retryCount < 3) {
 					const backoffDelay = Math.min(1000 * Math.pow(2, retryCount), 10000)
 					logger.info(`Retrying pre-key upload in ${backoffDelay}ms`)
@@ -538,6 +730,9 @@ export const makeSocket = (config: SocketConfig) => {
 					return uploadLogic(retryCount + 1)
 				}
 
+				// Permanent failure: leave `firstUnuploadedPreKeyId` UNCHANGED so
+				// the next uploadPreKeysToServerIfRequired call re-attempts
+				// these same keys instead of skipping past them.
 				throw uploadError
 			}
 		}
@@ -675,16 +870,276 @@ export const makeSocket = (config: SocketConfig) => {
 		} catch (err: any) {
 			// the encrypted stream can't be read past this point
 			logger.error({ err }, 'error in decoding frame')
-			void end(err)
+			void onConnectionEnd(err, 'transport')
 		}
 	}
 
-	const end = async (error: Error | undefined) => {
+	const runHandlers = async (
+		handlers: Array<(error: Error | undefined) => void | Promise<void>>,
+		error: Error | undefined
+	) => {
+		for (const handler of handlers) {
+			try {
+				await handler(error)
+			} catch (err) {
+				logger.error({ err }, 'error in socket end handler')
+			}
+		}
+	}
+
+	const settleConnect = (error?: Error) => {
+		const pending = pendingConnect
+		pendingConnect = undefined
+		if (!pending) return
+		if (error) pending.reject(error)
+		else pending.resolve()
+	}
+
+	/** Starts a new connection: fresh noise keys, a new WebSocket, `connecting` emitted on the next tick. */
+	const startConnection = () => {
+		if (!closed && status !== 'idle') {
+			return
+		}
+
+		if (status !== 'idle') {
+			// every connection after the first needs its own handshake keys
+			;({ keyPair: ephemeralKeyPair, handler: noise } = makeConnectionNoise())
+		}
+
+		closed = false
+		status = 'connecting'
+		lastDateRecv = undefined
+		ws.connect()
+
+		process.nextTick(() => {
+			if (closed) return
+			if (creds.me?.id) {
+				// start buffering important events
+				// if we're logged in
+				ev.buffer()
+				didStartBuffer = true
+			}
+
+			ev.emit('connection.update', { connection: 'connecting', receivedPendingNotifications: false, qr: undefined })
+		})
+	}
+
+	/**
+	 * Closes the current connection but keeps the socket: listeners, caches and
+	 * the event emitter stay, and `connect()` can start a new connection.
+	 * Returns false if no connection was open.
+	 */
+	const closeConnection = async (error: Error | undefined, initiatedBy: DisconnectInitiator) => {
 		if (closed) {
+			logger.trace({ trace: error?.stack }, 'connection already closed')
+			return false
+		}
+
+		closed = true
+		status = 'closing'
+		logger.info({ trace: error?.stack, initiatedBy }, error ? 'connection errored' : 'connection closed')
+
+		let finishClosing!: () => void
+		closingPromise = new Promise<void>(resolve => (finishClosing = resolve))
+		try {
+			clearInterval(keepAliveReq)
+			clearTimeout(qrTimer)
+
+			try {
+				await ws.close()
+			} catch {}
+
+			await runHandlers(connectionEndHandlers, error)
+
+			if (didStartBuffer && ev.isBuffering()) {
+				// the offline batch never finished; release what was buffered
+				ev.flush()
+			}
+
+			didStartBuffer = false
+			status = 'closed'
+			ev.emit('connection.update', {
+				connection: 'close',
+				lastDisconnect: {
+					error,
+					date: new Date(),
+					initiatedBy
+				}
+			})
+		} finally {
+			closingPromise = undefined
+			finishClosing()
+		}
+
+		return true
+	}
+
+	/** Decides whether to reconnect after a connection ended by itself, and schedules it. */
+	const afterConnectionEnded = (error: Error | undefined, initiatedBy: DisconnectInitiator) => {
+		if (!closed || destroying) {
+			// connect() already started a new connection, or the socket is being destroyed
+			return
+		}
+
+		const statusCode = (error as Boom | undefined)?.output?.statusCode
+		let delay: number | false = false
+		if (!stopReconnecting && reconnectPolicy) {
+			try {
+				delay = reconnectPolicy({
+					error,
+					statusCode,
+					initiatedBy,
+					attempt: reconnectAttempt + 1,
+					isLoggedIn: !!authState.creds.me?.id
+				})
+			} catch (err) {
+				logger.error({ err }, 'reconnect policy threw; not reconnecting')
+			}
+		}
+
+		if (delay === false || status === 'destroyed') {
+			reconnectAttempt = 0
+			settleConnect(error ?? new Boom('Connection Closed', { statusCode: DisconnectReason.connectionClosed }))
+			return
+		}
+
+		reconnectAttempt += 1
+		status = 'reconnecting'
+		logger.info({ attempt: reconnectAttempt, delayMs: delay, statusCode }, 'reconnecting')
+		reconnectTimer = setTimeout(() => {
+			reconnectTimer = undefined
+			if (status === 'reconnecting' && !stopReconnecting) {
+				startConnection()
+			}
+		}, delay)
+	}
+
+	/**
+	 * Called whenever the server, the network or a local failure ends the connection.
+	 * With `autoConnect` (the default) this destroys the socket, as in every release so far.
+	 */
+	const onConnectionEnd = async (error: Error | undefined, initiatedBy: DisconnectInitiator) => {
+		if (autoConnect) {
+			return end(error)
+		}
+
+		if (await closeConnection(error, initiatedBy)) {
+			afterConnectionEnded(error, initiatedBy)
+		}
+	}
+
+	const cancelReconnect = () => {
+		stopReconnecting = true
+		if (reconnectTimer) {
+			clearTimeout(reconnectTimer)
+			reconnectTimer = undefined
+		}
+
+		if (status === 'reconnecting') {
+			status = 'closed'
+		}
+	}
+
+	/**
+	 * Connects to WhatsApp. Resolves once the connection is open (logged in), and
+	 * rejects with the error that closed it if it closes first and no reconnect follows.
+	 * Calling it while connecting or open returns the same promise or resolves at once.
+	 */
+	const connect = async (): Promise<void> => {
+		if (destroying) {
+			throw new Boom('The socket was destroyed', { statusCode: DisconnectReason.connectionClosed })
+		}
+
+		stopReconnecting = false
+		if (status === 'open') {
+			return
+		}
+
+		if (!pendingConnect) {
+			let resolve!: () => void
+			let reject!: (err: Error) => void
+			const promise = new Promise<void>((res, rej) => {
+				resolve = res
+				reject = rej
+			})
+			pendingConnect = { promise, resolve, reject }
+		}
+
+		const { promise } = pendingConnect
+		if (status === 'connecting') {
+			return promise
+		}
+
+		if (closingPromise) {
+			await closingPromise
+		}
+
+		if (reconnectTimer) {
+			clearTimeout(reconnectTimer)
+			reconnectTimer = undefined
+		}
+
+		reconnectAttempt = 0
+		startConnection()
+		return promise
+	}
+
+	/**
+	 * Closes the connection and keeps the socket for a later `connect()`.
+	 * No reconnect happens until `connect()` is called again.
+	 */
+	const disconnect = async (error?: Error) => {
+		cancelReconnect()
+		if (destroying) {
+			return
+		}
+
+		const reason = error ?? new Boom('Disconnected', { statusCode: DisconnectReason.connectionClosed })
+		if (!(await closeConnection(reason, 'local'))) {
+			if (closingPromise) await closingPromise
+		}
+
+		settleConnect(reason)
+	}
+
+	/** Releases the socket for good: closes the connection, caches and listeners. It cannot connect again. */
+	const destroy = async (error?: Error) => {
+		if (destroying) {
+			return
+		}
+
+		destroying = true
+		cancelReconnect()
+		const reason = error ?? new Boom('Socket destroyed', { statusCode: DisconnectReason.connectionClosed })
+		if (!(await closeConnection(reason, 'local')) && closingPromise) {
+			await closingPromise
+		}
+
+		status = 'destroyed'
+		settleConnect(reason)
+		signalRepository.close?.()
+		await runHandlers(socketEndHandlers, reason)
+		ev.removeAllListeners('connection.update')
+		ev.destroy()
+	}
+
+	/**
+	 * Ends the connection and destroys the socket, exactly as in earlier releases.
+	 * Prefer `disconnect()` to keep the socket, or `destroy()` to release it.
+	 */
+	const end = async (error: Error | undefined) => {
+		if (destroying) {
 			logger.trace({ trace: error?.stack }, 'connection already closed')
 			return
 		}
 
+		destroying = true
+		if (closingPromise) {
+			// a disconnect() is finishing; let it emit its close first
+			await closingPromise
+		}
+
+		const hadConnection = !closed
 		closed = true
 		if (rejectConnectionReady) {
 			rejectConnectionReady(
@@ -692,6 +1147,8 @@ export const makeSocket = (config: SocketConfig) => {
 			)
 			rejectConnectionReady = undefined
 		}
+		cancelReconnect()
+		status = 'closing'
 		logger.info({ trace: error?.stack }, error ? 'connection errored' : 'connection closed')
 
 		clearInterval(keepAliveReq)
@@ -709,21 +1166,25 @@ export const makeSocket = (config: SocketConfig) => {
 			} catch {}
 		}
 
-		for (const handler of socketEndHandlers) {
-			try {
-				await handler(error)
-			} catch (err) {
-				logger.error({ err }, 'error in socket end handler')
-			}
+		if (hadConnection) {
+			await runHandlers(connectionEndHandlers, error)
 		}
 
-		ev.emit('connection.update', {
-			connection: 'close',
-			lastDisconnect: {
-				error,
-				date: new Date()
-			}
-		})
+		await runHandlers(socketEndHandlers, error)
+
+		status = 'destroyed'
+		settleConnect(error ?? new Boom('Connection Closed', { statusCode: DisconnectReason.connectionClosed }))
+
+		if (hadConnection) {
+			ev.emit('connection.update', {
+				connection: 'close',
+				lastDisconnect: {
+					error,
+					date: new Date()
+				}
+			})
+		}
+
 		ev.removeAllListeners('connection.update')
 		ev.destroy()
 	}
@@ -764,7 +1225,10 @@ export const makeSocket = (config: SocketConfig) => {
 				it could be that the network is down
 			*/
 			if (diff > keepAliveIntervalMs + 5000) {
-				void end(new Boom('Connection was lost', { statusCode: DisconnectReason.connectionLost }))
+				void onConnectionEnd(
+					new Boom('Connection was lost', { statusCode: DisconnectReason.connectionLost }),
+					'transport'
+				)
 			} else if (ws.isOpen) {
 				// if its all good, send a keep alive request
 				query({
@@ -819,7 +1283,7 @@ export const makeSocket = (config: SocketConfig) => {
 			})
 		}
 
-		void end(new Boom(msg || 'Intentional Logout', { statusCode: DisconnectReason.loggedOut }))
+		void onConnectionEnd(new Boom(msg || 'Intentional Logout', { statusCode: DisconnectReason.loggedOut }), 'local')
 	}
 
 	const requestPairingCode = async (phoneNumber: string, customPairingCode?: string): Promise<string> => {
@@ -922,15 +1386,29 @@ export const makeSocket = (config: SocketConfig) => {
 			await validateConnection()
 		} catch (err: any) {
 			logger.error({ err }, 'error in validating connection')
-			void end(err)
+			void onConnectionEnd(err, 'transport')
 		}
 	})
-	ws.on('error', mapWebSocketError(end))
-	ws.on('close', () => void end(new Boom('Connection Terminated', { statusCode: DisconnectReason.connectionClosed })))
+	ws.on(
+		'error',
+		mapWebSocketError(err => void onConnectionEnd(err, 'transport'))
+	)
+	ws.on(
+		'close',
+		() =>
+			void onConnectionEnd(
+				new Boom('Connection Terminated', { statusCode: DisconnectReason.connectionClosed }),
+				'transport'
+			)
+	)
 	// the server terminated the connection
 	ws.on(
 		'CB:xmlstreamend',
-		() => void end(new Boom('Connection Terminated by Server', { statusCode: DisconnectReason.connectionClosed }))
+		() =>
+			void onConnectionEnd(
+				new Boom('Connection Terminated by Server', { statusCode: DisconnectReason.connectionClosed }),
+				'server'
+			)
 	)
 	// QR gen
 	ws.on('CB:iq,type:set,pair-device', async (stanza: BinaryNode) => {
@@ -958,7 +1436,7 @@ export const makeSocket = (config: SocketConfig) => {
 
 			const refNode = refNodes.shift()
 			if (!refNode) {
-				void end(new Boom('QR refs attempts ended', { statusCode: DisconnectReason.timedOut }))
+				void onConnectionEnd(new Boom('QR refs attempts ended', { statusCode: DisconnectReason.timedOut }), 'local')
 				return
 			}
 
@@ -993,7 +1471,7 @@ export const makeSocket = (config: SocketConfig) => {
 			void sendUnifiedSession()
 		} catch (error: any) {
 			logger.info({ trace: error.stack }, 'error in pairing')
-			void end(error)
+			void onConnectionEnd(error, 'local')
 		}
 	})
 	// login complete
@@ -1009,6 +1487,23 @@ export const makeSocket = (config: SocketConfig) => {
 			} catch (e) {
 				logger.warn({ e }, 'failed to run digest after login')
 			}
+
+			// Pre-fetch the media_conn host once the socket is ready so
+			// later downloads (app-state external blobs, history sync,
+			// media messages) hit the CDN shard WhatsApp assigned this
+			// connection instead of the hardcoded `mmg.whatsapp.net`
+			// fallback. The result is cached + TTL-managed inside
+			// `refreshMediaConn` itself, so subsequent calls are no-ops
+			// until the TTL expires. Failure here is non-fatal — uploads
+			// already re-fetch on demand, and downloads fall back to
+			// `DEF_MEDIA_HOST` (so we end up where we were before this
+			// fix), just with a structured warning the operator can
+			// alert on.
+			try {
+				await refreshMediaConn()
+			} catch (err) {
+				logger.warn({ err }, 'failed to pre-fetch media_conn on socket open')
+			}
 		} catch (err) {
 			logger.warn({ err }, 'failed to send initial passive iq')
 		}
@@ -1016,9 +1511,17 @@ export const makeSocket = (config: SocketConfig) => {
 		logger.info('opened connection to WA')
 		clearTimeout(qrTimer) // will never happen in all likelyhood -- but just in case WA sends success on first try
 
+		if (!autoConnect && closed) {
+			// this connection ended while the login steps above were running
+			return
+		}
+
 		ev.emit('creds.update', { me: { ...authState.creds.me!, lid: node.attrs.lid } })
 
+		status = 'open'
+		reconnectAttempt = 0
 		ev.emit('connection.update', { connection: 'open' })
+		settleConnect()
 		void sendUnifiedSession()
 
 		if (node.attrs.lid && authState.creds.me?.id) {
@@ -1055,16 +1558,19 @@ export const makeSocket = (config: SocketConfig) => {
 
 		const { reason, statusCode } = getErrorCodeFromStreamError(node)
 
-		void end(new Boom(`Stream Errored (${reason})`, { statusCode, data: reasonNode || node }))
+		void onConnectionEnd(new Boom(`Stream Errored (${reason})`, { statusCode, data: reasonNode || node }), 'server')
 	})
 	// stream fail, possible logout
 	ws.on('CB:failure', (node: BinaryNode) => {
 		const reason = +(node.attrs.reason || 500)
-		void end(new Boom('Connection Failure', { statusCode: reason, data: node.attrs }))
+		void onConnectionEnd(new Boom('Connection Failure', { statusCode: reason, data: node.attrs }), 'server')
 	})
 
 	ws.on('CB:ib,,downgrade_webclient', () => {
-		void end(new Boom('Multi-device beta not joined', { statusCode: DisconnectReason.multideviceMismatch }))
+		void onConnectionEnd(
+			new Boom('Multi-device beta not joined', { statusCode: DisconnectReason.multideviceMismatch }),
+			'server'
+		)
 	})
 
 	ws.on('CB:ib,,offline_preview', async (node: BinaryNode) => {
@@ -1086,16 +1592,9 @@ export const makeSocket = (config: SocketConfig) => {
 	})
 
 	let didStartBuffer = false
-	process.nextTick(() => {
-		if (creds.me?.id) {
-			// start buffering important events
-			// if we're logged in
-			ev.buffer()
-			didStartBuffer = true
-		}
-
-		ev.emit('connection.update', { connection: 'connecting', receivedPendingNotifications: false, qr: undefined })
-	})
+	if (autoConnect) {
+		startConnection()
+	}
 
 	// called when all offline notifs are handled
 	ws.on('CB:ib,,offline', (node: BinaryNode) => {
@@ -1176,8 +1675,14 @@ export const makeSocket = (config: SocketConfig) => {
 		}
 	}
 
+	/** Runs `handler` once, when the socket is destroyed (`end()`, `destroy()`, or any close with `autoConnect`). */
 	const registerSocketEndHandler = (handler: (error: Error | undefined) => void | Promise<void>) => {
 		socketEndHandlers.push(handler)
+	}
+
+	/** Runs `handler` every time a connection ends, before `connection: 'close'` is emitted. */
+	const registerConnectionEndHandler = (handler: (error: Error | undefined) => void | Promise<void>) => {
+		connectionEndHandlers.push(handler)
 	}
 
 	/**
@@ -1233,12 +1738,23 @@ export const makeSocket = (config: SocketConfig) => {
 		sendNode,
 		logout,
 		end,
+		connect,
+		disconnect,
+		destroy,
+		/** Where the socket is in its life. `sock.status` reads the same value. */
+		getStatus: (): SocketStatus => status,
 		registerSocketEndHandler,
+		registerConnectionEndHandler,
 		onUnexpectedError,
 		uploadPreKeys,
 		uploadPreKeysToServerIfRequired,
 		digestKeyBundle,
 		rotateSignedPreKey,
+		// Media routing (Stage 11): per-socket `media_conn`-derived host so
+		// any layer above can route its downloads / uploads through the
+		// shard WhatsApp assigned this connection.
+		refreshMediaConn,
+		getMediaHost,
 		requestPairingCode,
 		updateServerTimeOffset,
 		sendUnifiedSession,

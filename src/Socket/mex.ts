@@ -133,7 +133,14 @@ export const extractNewsletterMetadataFromBinaryNode = (
 		if (!current || depth > 10) return
 		capture(current.tag, current.content)
 		if (current.tag.toLowerCase() === 'text' && parentTag) capture(parentTag, current.content)
-		for (const [key, value] of Object.entries(current.attrs || {})) capture(key, value)
+		for (const [key, value] of Object.entries(current.attrs || {})) {
+			// A <picture> node's bare `id` attr is the picture id, not a newsletter JID.
+			// capture() routes bare `id` values through the newsletter-ID matcher and
+			// drops non-matching values, so qualify it before capturing.
+			const captureKey =
+				current.tag.toLowerCase() === 'picture' && key.toLowerCase() === 'id' ? 'picture_id' : key
+			capture(captureKey, value)
+		}
 		if (Array.isArray(current.content)) {
 			for (const child of current.content) visit(child, depth + 1, current.tag)
 		} else {
@@ -205,7 +212,10 @@ export const executeWMexQuery = async <T>(
 				return { id: `${jidMatch[0]}@newsletter` } as unknown as T
 			}
 
-			throw new Boom('Failed to parse Mex response', { statusCode: 400, data: result })
+			throw new Boom('Failed to parse ' + action + ' response: expected a JSON WMex result.', {
+				statusCode: 502,
+				data: { queryId, dataPath, responseTag: result.tag, responseAttrs: result.attrs }
+			})
 		}
 		const errors = Array.isArray(data.errors) ? data.errors : []
 		if (errors.length) {

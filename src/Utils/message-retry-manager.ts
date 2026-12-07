@@ -1,5 +1,5 @@
 import { LRUCache } from 'lru-cache'
-import type { proto } from '../../WAProto/index.js'
+import type { proto } from 'protococktail'
 import type { ILogger } from './logger'
 
 /** Number of sent messages to cache in memory for handling retry receipts */
@@ -77,10 +77,16 @@ export class MessageRetryManager {
 	})
 	private messageKeyIndex = new Map<string, string>()
 	private sessionRecreateHistory = new LRUCache<string, number>({
+		// M12: bound the cache. Without a max, a server that targets us with a
+		// stream of unique-jid identity changes could grow this map without
+		// bound. 10k entries × ~32 bytes per jid + timestamp = ~320 KB ceiling.
+		max: 10_000,
 		ttl: RECREATE_SESSION_TIMEOUT * 2,
 		ttlAutopurge: true
 	})
 	private retryCounters = new LRUCache<string, number>({
+		// M12: bound the cache (see sessionRecreateHistory above).
+		max: 10_000,
 		ttl: 15 * 60 * 1000,
 		ttlAutopurge: true,
 		updateAgeOnGet: true
@@ -199,7 +205,7 @@ export class MessageRetryManager {
 
 		// Validate it's a known RetryReason
 		if (code >= RetryReason.UnknownError && code <= RetryReason.StatusRevokeDelay) {
-			return code as RetryReason
+			return code
 		}
 
 		return RetryReason.UnknownError
@@ -233,6 +239,27 @@ export class MessageRetryManager {
 	 */
 	hasExceededMaxRetries(messageId: string): boolean {
 		return this.getRetryCount(messageId) >= this.maxMsgRetryCount
+	}
+
+	/**
+	 * Atomic check-and-increment: returns `{ proceed: true, count }` if the
+	 * retry attempt is allowed (and the counter was incremented), or
+	 * `{ proceed: false, count }` if the message is already at or past the
+	 * retry limit. JavaScript's single-threaded execution model means the
+	 * read+increment happens within one sync block — no external await can
+	 * interleave. Prefer this over calling `hasExceededMaxRetries` followed
+	 * by `incrementRetryCount` separately (M12 fold).
+	 */
+	tryIncrement(messageId: string): { proceed: boolean; count: number } {
+		const current = this.getRetryCount(messageId)
+		if (current >= this.maxMsgRetryCount) {
+			return { proceed: false, count: current }
+		}
+
+		const next = current + 1
+		this.retryCounters.set(messageId, next)
+		this.statistics.totalRetries++
+		return { proceed: true, count: next }
 	}
 
 	/**
@@ -310,7 +337,7 @@ export class MessageRetryManager {
 
 	hasSameBaseKey(addr: string, msgId: string, baseKey: Uint8Array): boolean {
 		const stored = this.baseKeys.get(`${addr}:${msgId}`)
-		if (!stored || stored.length !== baseKey.length) {
+		if (stored?.length !== baseKey.length) {
 			return false
 		}
 

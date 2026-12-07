@@ -1,10 +1,10 @@
-import { proto } from '../../WAProto/index.js'
+import { proto } from 'protococktail'
+import { dictVersion } from 'protococktail/binary'
 import { makeLibSignalRepository } from '../Signal/libsignal'
 import type { AuthenticationState, SocketConfig, WAVersion } from '../Types'
 import { Browsers } from '../Utils/browser-utils'
 import logger from '../Utils/logger'
-
-const version = [2, 3000, 1056491763]
+const version = [2, 3000, 1057620564]
 
 export const UNAUTHORIZED_CODES = [401, 403, 419]
 
@@ -29,7 +29,8 @@ export const STATUS_EXPIRY_SECONDS = 24 * 60 * 60
 export const PLACEHOLDER_MAX_AGE_SECONDS = 14 * 24 * 60 * 60
 
 export const NOISE_MODE = 'Noise_XX_25519_AESGCM_SHA256\0\0\0\0'
-export const DICT_VERSION = 3
+/** WABinary dictionary version (WAWapDict), from protococktail. */
+export const DICT_VERSION = dictVersion
 export const KEY_BUNDLE_TYPE = Buffer.from([5])
 export const NOISE_WA_HEADER = Buffer.from([87, 65, 6, DICT_VERSION]) // last is "DICT_VERSION"
 /** from: https://stackoverflow.com/questions/3809401/what-is-a-good-regular-expression-to-match-a-url */
@@ -110,18 +111,6 @@ export const MEDIA_PATH_MAP: { [T in MediaType]?: string } = {
 	'md-app-state': '',
 	'md-msg-hist': '/mms/md-app-state',
 	'biz-cover-photo': '/pps/biz-cover-photo'
-}
-
-export const NEWSLETTER_MEDIA_PATH_MAP: { [T in MediaType]?: string } = {
-	image: '/newsletter/newsletter-image',
-	video: '/newsletter/newsletter-video',
-	document: '/newsletter/newsletter-document',
-	audio: '/newsletter/newsletter-audio',
-	gif: '/newsletter/newsletter-gif',
-	ptt: '/newsletter/newsletter-ptt',
-	ptv: '/newsletter/newsletter-ptv',
-	sticker: '/newsletter/newsletter-sticker-pack',
-	'thumbnail-link': '/newsletter/newsletter-image'
 }
 
 export const MEDIA_HKDF_KEY_MAPPING = {

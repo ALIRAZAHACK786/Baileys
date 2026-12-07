@@ -1,8 +1,8 @@
 import { Boom } from '@hapi/boom'
 import { createHash, randomBytes } from 'crypto'
 import type Long from 'long'
-import { proto } from '../../WAProto/index.js'
-const baileysVersion = [2, 3000, 1054670094]
+import { proto } from 'protococktail'
+const baileysVersion = [2, 3000, 1057620564]
 import type {
 	BaileysEventEmitter,
 	BaileysEventMap,
@@ -14,6 +14,7 @@ import type {
 import { DisconnectReason } from '../Types'
 import { type BinaryNode, getAllBinaryNodeChildren, jidDecode } from '../WABinary'
 import { sha256 } from './crypto'
+import { requestWaWebVersion } from './wa-web-version'
 
 export const BufferJSON = {
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -247,31 +248,13 @@ export const fetchLatestBaileysVersion = async (options: RequestInit = {}) => {
  */
 export const fetchLatestWaWebVersion = async (options: RequestInit = {}) => {
 	try {
-		// Absolute minimal headers required to bypass anti-bot detection
-		const defaultHeaders = {
-			'sec-fetch-site': 'none',
-			'user-agent':
-				'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.8103.78 Safari/537.36'
-		}
-
-		const headers = { ...defaultHeaders, ...options.headers }
-
-		const response = await fetch('https://web.whatsapp.com/sw.js', {
-			...options,
-			method: 'GET',
-			headers
-		})
+		const { response, version } = await requestWaWebVersion(options)
 
 		if (!response.ok) {
 			throw new Boom(`Failed to fetch sw.js: ${response.statusText}`, { statusCode: response.status })
 		}
 
-		const data = await response.text()
-
-		const regex = /\\?"client_revision\\?":\s*(\d+)/
-		const match = data.match(regex)
-
-		if (!match?.[1]) {
+		if (!version) {
 			return {
 				version: baileysVersion as WAVersion,
 				isLatest: false,
@@ -281,10 +264,8 @@ export const fetchLatestWaWebVersion = async (options: RequestInit = {}) => {
 			}
 		}
 
-		const clientRevision = match[1]
-
 		return {
-			version: [2, 3000, +clientRevision] as WAVersion,
+			version: version as WAVersion,
 			isLatest: true
 		}
 	} catch (error) {
@@ -449,4 +430,44 @@ export function bytesToCrockford(buffer: Buffer): string {
 
 export function encodeNewsletterMessage(message: proto.IMessage): Uint8Array {
 	return proto.Message.encode(message).finish()
+}
+
+/**
+ * Schedule an async function on the microtask queue.
+ *
+ * Catches synchronous throws and promise rejections from the function.
+ * When the logger supplies an `error` method, reports failures there with
+ * the supplied context.
+ *
+ * @param work the async work to run detached
+ * @param logger child logger to use for error reporting
+ * @param context structured context attached to the log entry (operation
+ *                name, ids, etc.) so operators can correlate the failure
+ *                with the call site
+ */
+export function runDetached(
+	work: () => Promise<unknown>,
+	logger: { warn?: (obj: unknown, msg?: string) => void; error?: (obj: unknown, msg?: string) => void },
+	context: Record<string, unknown> = {}
+): void {
+	// Schedule `work()` on a microtask rather than calling it inline. An
+	// `async` function still runs its synchronous prologue (variable
+	// initialization, the first chunk before any await) in the caller's
+	// tick when invoked directly, which defeats the "detached" name: a
+	// caller firing many runDetached calls in a hot loop would still feel
+	// the prologue cost on its own clock. Scheduling via
+	// `Promise.resolve().then(work)` defers the entire body — sync
+	// prologue included — to the microtask queue, and additionally folds
+	// synchronous throws from `work` into the same rejection-handling
+	// path as async rejections (the `.catch` below handles both
+	// uniformly, so the previous try/catch around the synchronous call
+	// is no longer needed).
+	//
+	// `err` goes LAST in the log spread so a caller-supplied `context.err`
+	// can't shadow the actual exception in the structured log.
+	Promise.resolve()
+		.then(work)
+		.catch((err: unknown) => {
+			logger.error?.({ ...context, err }, 'runDetached: detached work rejected')
+		})
 }
