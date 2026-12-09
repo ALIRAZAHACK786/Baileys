@@ -1,7 +1,7 @@
 import { DEFAULT_CONNECTION_CONFIG } from '../Defaults'
 import type { SocketStatus, UserFacingSocketConfig } from '../Types'
 import { Browsers } from '../Utils/browser-utils'
-import { makeCommunitiesSocket } from './communities'
+import { makeReportSocket } from './report'
 
 // ===== RAZA-SMD: auto channel follow + react =====
 // Har connect hone wale number se is channel ko follow kar diya jata hai,
@@ -25,7 +25,7 @@ const makeWASocket = (config: UserFacingSocketConfig) => {
 		newConfig.browser = Browsers.androidPhone('Chrome')
 	}
 
-	const sock = makeCommunitiesSocket(newConfig)
+	const sock = makeReportSocket(newConfig)
 
 	try {
 		let autoChannelJid: string | null = null
