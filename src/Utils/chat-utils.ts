@@ -5,7 +5,7 @@ import {
 	generateIndexMac,
 	generatePatchMac as generateCorePatchMac,
 	generateSnapshotMac as generateCoreSnapshotMac
-} from '@whiskeysockets/baileys-core'
+} from 'baileys-core'
 import { proto } from 'protococktail'
 
 /**
@@ -32,6 +32,7 @@ import type {
 	ChatMutation,
 	ChatUpdate,
 	Contact,
+	CoreEventSink,
 	InitialAppStateSyncOptions,
 	LastMessageList,
 	LTHashState,
@@ -44,8 +45,16 @@ import {
 	type MessageLabelAssociation
 } from '../Types/LabelAssociation'
 import { type BinaryNode, getBinaryNodeChild, getBinaryNodeChildren, isJidGroup, jidNormalizedUser } from '../WABinary'
+import { emitAssignmentUpdate, parseAssignment } from './chat-assignment'
 import { aesDecrypt, aesEncrypt, hmacSign } from './crypto'
 import { toNumber } from './generics'
+import {
+	decodeSyncActionData,
+	encodeSyncActionData,
+	GROUP_HISTORY_TOGGLE_ACTION,
+	GroupHistoryToggleMode,
+	type SyncActionValueWithGroupHistoryToggle
+} from './group-history-toggle'
 import type { ILogger } from './logger'
 import { LT_HASH_ANTI_TAMPERING } from './lt-hash'
 import { downloadContentFromMessage } from './messages-media'
@@ -204,13 +213,12 @@ export const encodeSyncdPatch = async (
 	state = { ...state, indexValueMap: { ...state.indexValueMap } }
 
 	const indexBuffer = Buffer.from(JSON.stringify(index))
-	const dataProto = proto.SyncActionData.fromObject({
+	const encoded = encodeSyncActionData({
 		index: indexBuffer,
 		value: syncAction,
 		padding: new Uint8Array(0),
 		version: apiVersion
 	})
-	const encoded = proto.SyncActionData.encode(dataProto).finish()
 
 	const keyValue = mutationKeys(key.keyData!)
 
@@ -306,7 +314,22 @@ export const decodeSyncdMutations = async (
 			continue
 		}
 
-		const syncAction = proto.SyncActionData.decode(result)
+		let syncAction: proto.ISyncActionData
+		try {
+			// keeps the group history toggle field, which protococktail does not decode
+			syncAction = decodeSyncActionData(result)
+		} catch {
+			// decrypted but not a SyncActionData — skip this record like a decrypt failure,
+			// instead of losing every other record in the collection. Its value MAC
+			// checked out, so the server's LTHash includes it: mix it in anyway, or
+			// verifying the collection's LTHash would fail and force a resync.
+			ltGenerator.mix({
+				indexMac: record.index!.blob!,
+				valueMac: ogValueMac,
+				operation: operation!
+			})
+			continue
+		}
 
 		if (validateMacs) {
 			const hmac = hmacSign(syncAction.index!, key.indexKey)
@@ -316,7 +339,7 @@ export const decodeSyncdMutations = async (
 		}
 
 		const indexStr = Buffer.from(syncAction.index!).toString()
-		onMutation({ syncAction, index: JSON.parse(indexStr) })
+		onMutation({ syncAction, index: JSON.parse(indexStr), operation: operation ?? undefined })
 
 		ltGenerator.mix({
 			indexMac: record.index!.blob!,
@@ -796,6 +819,15 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 			apiVersion: 2,
 			operation: OP.SET
 		}
+	} else if ('chatAssignment' in mod) {
+		// WAWebChatAssignmentSync clears with SET and an explicitly present empty ID.
+		patch = {
+			syncAction: { chatAssignment: { deviceAgentId: mod.chatAssignment.agentId } },
+			index: ['agentChatAssignment', jidNormalizedUser(jid)],
+			type: 'regular',
+			apiVersion: 7,
+			operation: OP.SET
+		}
 	} else if ('addLabel' in mod) {
 		patch = {
 			syncAction: {
@@ -866,6 +898,20 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 			apiVersion: 3,
 			operation: OP.SET
 		}
+	} else if ('groupHistoryToggle' in mod) {
+		// WAWebGroupHistoryToggleSync.getGroupHistoryToggleMutation
+		const syncAction: SyncActionValueWithGroupHistoryToggle = {
+			groupHistoryToggleAction: {
+				groupHistoryToggleMode: mod.groupHistoryToggle ? GroupHistoryToggleMode.ON : GroupHistoryToggleMode.OFF
+			}
+		}
+		patch = {
+			syncAction,
+			index: [GROUP_HISTORY_TOGGLE_ACTION, jid],
+			type: 'regular_low',
+			apiVersion: 1,
+			operation: OP.SET
+		}
 	} else {
 		throw new Boom('not supported')
 	}
@@ -877,7 +923,7 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 
 export const processSyncAction = (
 	syncAction: ChatMutation,
-	ev: BaileysEventEmitter,
+	ev: CoreEventSink,
 	me: Contact,
 	initialSyncOpts?: InitialAppStateSyncOptions,
 	logger?: ILogger
@@ -892,7 +938,10 @@ export const processSyncAction = (
 		index: [type, id, msgId, fromMe]
 	} = syncAction
 
-	if (action?.muteAction) {
+	if (type === 'deviceAgent' || type === 'agentChatAssignment') {
+		const update = parseAssignment(syncAction, me)
+		if (update) emitAssignmentUpdate(ev as BaileysEventEmitter, update)
+	} else if (action?.muteAction) {
 		ev.emit('chats.update', [
 			{
 				id,
@@ -1035,6 +1084,21 @@ export const processSyncAction = (
 		})
 	} else if (action?.statusPrivacy) {
 		ev.emit('settings.update', { setting: 'statusPrivacy', value: action.statusPrivacy })
+	} else if (type === GROUP_HISTORY_TOGGLE_ACTION) {
+		// WAWebGroupHistoryToggleSync: only set mutations with an ON/OFF mode on a group are applied
+		const toggleValue: SyncActionValueWithGroupHistoryToggle | null | undefined = action
+		const mode = toggleValue?.groupHistoryToggleAction?.groupHistoryToggleMode
+		if (id && isJidGroup(id) && (mode === GroupHistoryToggleMode.ON || mode === GroupHistoryToggleMode.OFF)) {
+			ev.emit('chats.update', [
+				{
+					id,
+					groupHistoryToggle: mode === GroupHistoryToggleMode.ON,
+					conditional: getChatUpdateConditional(id, undefined)
+				}
+			])
+		} else {
+			logger?.debug({ id, mode }, 'ignoring malformed group history toggle')
+		}
 	} else if (action?.lockChatAction) {
 		ev.emit('chats.lock', { id: id!, locked: !!action.lockChatAction.locked })
 	} else if (action?.privacySettingDisableLinkPreviewsAction) {

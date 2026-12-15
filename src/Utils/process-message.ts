@@ -2,9 +2,9 @@ import { Boom } from '@hapi/boom'
 import { proto } from 'protococktail'
 import type {
 	AuthenticationCreds,
-	BaileysEventEmitter,
 	CacheStore,
 	Chat,
+	CoreEventSink,
 	GroupMetadata,
 	GroupParticipant,
 	LIDMapping,
@@ -25,19 +25,20 @@ import {
 	isHostedLidUser,
 	isHostedPnUser,
 	isJidBroadcast,
+	isJidGroup,
+	isJidNewsletter,
 	isJidStatusBroadcast,
 	jidDecode,
 	jidEncode,
 	jidNormalizedUser
 } from '../WABinary'
-import { aesDecryptGCM, hmacSign } from './crypto'
-import { decryptMessageEdit, isEncryptedMessageEdit } from './decrypt-message-edit'
 import { getKeyAuthor, toNumber } from './generics'
 import { downloadAndProcessHistorySyncNotification } from './history'
 import { makeLockManager } from './lock-manager'
 import type { ILogger } from './logger'
 import { decryptMessageAddon, getMessageAddonKind, makeAddonParentLookup } from './message-addon'
 import { messageSecretCrypto } from './message-secret-crypto'
+import type { MessageSecretStore } from './message-secret-store'
 import { buildMergedTcTokenIndexWrite, resolveTcTokenJid } from './tc-token-utils'
 
 /**
@@ -56,7 +57,7 @@ import { buildMergedTcTokenIndexWrite, resolveTcTokenJid } from './tc-token-util
  */
 const processedMessageLocks = makeLockManager()
 
-export type ProcessMessageContext = {
+type ProcessMessageContext = {
 	shouldProcessHistoryMsg: boolean
 	placeholderResendCache?: CacheStore
 	/**
@@ -73,7 +74,7 @@ export type ProcessMessageContext = {
 	processedMessageCache?: CacheStore
 	creds: AuthenticationCreds
 	keyStore: SignalKeyStoreWithTransaction
-	ev: BaileysEventEmitter
+	ev: CoreEventSink
 	logger?: ILogger
 	options: RequestInit
 	signalRepository: SignalRepositoryWithLIDStore
@@ -87,6 +88,31 @@ export type ProcessMessageContext = {
 	getMediaHost?: () => string
 	/** upsert type of the message being processed; decrypted comments are upserted with it */
 	upsertType?: MessageUpsertType
+	/**
+	 * Where message secrets are stored. When set, the secret of the processed
+	 * message and of history sync messages is stored, and addons look their
+	 * parent up here before `getMessage`.
+	 */
+	messageSecretStore?: MessageSecretStore
+}
+
+/**
+ * The revoked message's key from our side. The revoke carries it from the
+ * revoker's side: an admin revoke names the original sender as participant,
+ * otherwise the revoker is the sender.
+ */
+const getRevokedMessageKey = (
+	revokeKey: WAMessageKey,
+	targetKey: proto.IMessageKey,
+	{ me }: Pick<AuthenticationCreds, 'me'>
+): WAMessageKey => {
+	const sender = targetKey.participant
+	if (sender && !areJidsSameUser(sender, revokeKey.participant || revokeKey.remoteJid!)) {
+		const isMe = areJidsSameUser(sender, me?.id) || (!!me?.lid && areJidsSameUser(sender, me.lid))
+		return { remoteJid: revokeKey.remoteJid, id: targetKey.id, fromMe: isMe, participant: sender }
+	}
+
+	return { ...revokeKey, id: targetKey.id }
 }
 
 const REAL_MSG_STUB_TYPES = new Set([
@@ -229,8 +255,7 @@ export const isRealMessage = (message: WAMessage) => {
 		hasSomeContent &&
 		!normalizedContent?.protocolMessage &&
 		!normalizedContent?.reactionMessage &&
-		!normalizedContent?.pollUpdateMessage &&
-		!isEncryptedMessageEdit(normalizedContent)
+		!normalizedContent?.pollUpdateMessage
 	)
 }
 
@@ -335,14 +360,19 @@ async function processMessageAddon(
 		signalRepository,
 		getMessage,
 		logger,
-		upsertType
-	}: Pick<ProcessMessageContext, 'ev' | 'creds' | 'signalRepository' | 'getMessage' | 'logger' | 'upsertType'>
+		upsertType,
+		messageSecretStore
+	}: Pick<
+		ProcessMessageContext,
+		'ev' | 'creds' | 'signalRepository' | 'getMessage' | 'logger' | 'upsertType' | 'messageSecretStore'
+	>
 ) {
 	const result = await decryptMessageAddon(
 		{ key: message.key, message: message.message, messageTimestamp: message.messageTimestamp },
 		{
 			me: { id: creds.me!.id, lid: creds.me!.lid },
 			getParent: makeAddonParentLookup(getMessage),
+			getStoredParent: messageSecretStore && (key => messageSecretStore.get(key)),
 			lidMapping: signalRepository.lidMapping,
 			logger
 		}
@@ -400,7 +430,29 @@ async function processMessageAddon(
 
 			ev.emit('messages.update', [
 				{
-					key: { ...message.key, id: result.targetKey.id },
+					key: {
+						...message.key,
+						id: result.targetKey.id,
+						// Preserve the actual editor separately so consumers never have to
+						// infer it from the key's author fields. In group chats
+						// participant/participantAlt identify the person; remoteJidAlt can
+						// be a chat alias and must not outrank that identity.
+						...(result.kind === 'messageEdit'
+							? {
+									editActorJid: jidNormalizedUser(
+										message.key.fromMe
+											? creds.me!.id
+											: message.key.participantAlt ||
+												message.key.participant ||
+												message.key.remoteJidAlt ||
+												message.key.remoteJid ||
+												''
+									),
+									editActorFromMe: !!message.key.fromMe,
+									editActorPushName: message.pushName || undefined
+								}
+							: {})
+					},
 					update: {
 						message: { editedMessage: { message: edit.editedMessage } },
 						messageTimestamp: edit.timestampMs
@@ -412,12 +464,14 @@ async function processMessageAddon(
 			break
 		}
 
-		case 'encComment':
-			ev.emit('messages.upsert', {
-				messages: [{ ...message, message: result.message, commentMetadata: { commentParentKey: result.targetKey } }],
-				type: upsertType ?? 'notify'
-			})
+		case 'encComment': {
+			const comment = { ...message, message: result.message, commentMetadata: { commentParentKey: result.targetKey } }
+			// a comment's own secret is inside the encrypted payload, so the envelope did not carry it
+			messageSecretStore?.rememberMessages([comment])
+			ev.emit('messages.upsert', { messages: [comment], type: upsertType ?? 'notify' })
 			break
+		}
+
 		default:
 			// poll add-option payloads have no field in the bundled WAProto yet; callers can
 			// still decrypt them with decryptMessageAddon
@@ -425,7 +479,7 @@ async function processMessageAddon(
 	}
 }
 
-export const processMessage = async (
+const processMessage = async (
 	message: WAMessage,
 	{
 		shouldProcessHistoryMsg,
@@ -439,7 +493,8 @@ export const processMessage = async (
 		options,
 		getMessage,
 		getMediaHost,
-		upsertType
+		upsertType,
+		messageSecretStore
 	}: ProcessMessageContext
 ) => {
 	// M8: idempotency guard. Redelivered messages (from a retry-receipt
@@ -457,22 +512,26 @@ export const processMessage = async (
 	let idempotencyKey: string | undefined
 	if (processedMessageCache && message.key?.id) {
 		const sender = getKeyAuthor(message.key, creds.me!.id)
-		idempotencyKey = `${message.key.id}:${sender}`
+		const key = `${message.key.id}:${sender}`
 
 		// Atomic check-and-set under a per-(msgId, sender) lock so two
 		// concurrent duplicates can't both observe an empty cache between
 		// their own `get` and `set`, both pass the guard, and both fully
 		// process. The lock is held ONLY across the RMW — the body runs
 		// outside it, so non-duplicate work still proceeds in parallel.
-		const alreadyProcessed = await processedMessageLocks.withLock(
-			{ namespace: 'process-msg', id: idempotencyKey },
-			async () => {
-				const already = await processedMessageCache.get<boolean>(idempotencyKey!)
-				if (already) return true
-				await processedMessageCache.set(idempotencyKey!, true)
-				return false
+		const alreadyProcessed = await processedMessageLocks.withLock({ namespace: 'process-msg', id: key }, async () => {
+			const already = await processedMessageCache.get<boolean>(key)
+			if (already) return true
+			// a decrypt-failure stub is not the message: the sender resends it under the
+			// same id after our retry receipt, and that copy must still be processed.
+			// Not marking it also means a failure below has no marker to roll back.
+			if (message.messageStubType !== WAMessageStubType.CIPHERTEXT) {
+				await processedMessageCache.set(key, true)
+				idempotencyKey = key
 			}
-		)
+
+			return false
+		})
 
 		if (alreadyProcessed) {
 			logger?.debug?.({ msgId: message.key.id, sender }, 'processMessage: skipping redelivered message (M8 guard)')
@@ -489,6 +548,8 @@ export const processMessage = async (
 		const meId = creds.me!.id
 		const { accountSettings } = creds
 
+		messageSecretStore?.rememberMessages([message])
+
 		const chat: Partial<Chat> = { id: jidNormalizedUser(getChatId(message.key)) }
 		const isRealMsg = isRealMessage(message)
 
@@ -503,103 +564,38 @@ export const processMessage = async (
 
 		const content = normalizeMessageContent(message.message)
 
-	// Newer WhatsApp clients send edits as authenticated secretEncryptedMessage envelopes.
-	// Resolve the original message so its messageSecret can authenticate and decrypt the edit.
-	if (isEncryptedMessageEdit(content)) {
-		const encryptedEdit = content.secretEncryptedMessage
-		const target = encryptedEdit.targetMessageKey as WAMessageKey
-		if (!target?.id) {
-			logger?.warn({ msgId: message.key.id }, 'received encrypted MESSAGE_EDIT without a target message ID')
-			return
-		}
+		// Mirror WAWebEphemeralSyncResponse.syncEphemeralSetting for 1:1 chats:
+		// propagate disappearing settings carried on incoming message contextInfo.
+		if (isRealMsg && chat.id && !isJidGroup(chat.id) && !isJidBroadcast(chat.id) && !isJidNewsletter(chat.id)) {
+			const contentType = getContentType(content)
+			const msgContent = contentType ? content?.[contentType] : undefined
+			const contextInfo =
+				typeof msgContent === 'object' && msgContent !== null && 'contextInfo' in msgContent
+					? msgContent.contextInfo
+					: undefined
+			if (contextInfo) {
+				// Use own-property checks so protobufjs prototype defaults (expiration: 0)
+				// on plain replies without ephemeral fields do not emit a false update.
+				const hasExpiration =
+					Object.prototype.hasOwnProperty.call(contextInfo, 'expiration') &&
+					contextInfo.expiration !== undefined &&
+					contextInfo.expiration !== null
+				const hasSettingTs =
+					Object.prototype.hasOwnProperty.call(contextInfo, 'ephemeralSettingTimestamp') &&
+					contextInfo.ephemeralSettingTimestamp !== undefined &&
+					contextInfo.ephemeralSettingTimestamp !== null
+				if ((hasExpiration && contextInfo.expiration! > 0) || hasSettingTs) {
+					chat.ephemeralExpiration = contextInfo.expiration || null
+					if (hasSettingTs) {
+						chat.ephemeralSettingTimestamp = toNumber(contextInfo.ephemeralSettingTimestamp)
+					}
 
-		try {
-			const targetKey: WAMessageKey = {
-				...message.key,
-				...target,
-				remoteJid: target.remoteJid || message.key.remoteJid,
-				id: target.id,
-				// Do NOT inherit author fields from the edit envelope. Those fields
-				// identify the EDITOR, not the original target message. The bot's
-				// getMessage callback may hydrate these from its cached original key.
-				fromMe: target.fromMe,
-				participant: target.participant,
-				participantAlt: target.participantAlt,
-				remoteJidAlt: target.remoteJidAlt,
-				addressingMode: target.addressingMode
-			}
-			const originalContent = await getMessage(targetKey)
-			const normalizedOriginal = normalizeMessageContent(originalContent)
-			const messageSecret =
-				originalContent?.messageContextInfo?.messageSecret || normalizedOriginal?.messageContextInfo?.messageSecret
-			if (!messageSecret) {
-				logger?.warn(
-					{ targetMessageId: target.id, remoteJid: targetKey.remoteJid },
-					'cannot decrypt MESSAGE_EDIT: original message or messageSecret is missing from getMessage store'
-				)
-				return
-			}
-
-			// In group chats participant/participantAlt identify the person;
-			// remoteJidAlt can be a chat alias and must not outrank that identity.
-			const editKeyAuthor = (key: WAMessageKey) => key.fromMe
-				? meId
-				: (key.participantAlt || key.participant || key.remoteJidAlt || key.remoteJid || '')
-			const originalSenderJid = editKeyAuthor(targetKey)
-			const editorJid = editKeyAuthor(message.key)
-			const decodedEdit = decryptMessageEdit(encryptedEdit, {
-				originalSenderJid,
-				originalMsgId: target.id,
-				messageSecret,
-				editorJid
-			})
-			const editProtocol = decodedEdit.protocolMessage
-			if (editProtocol?.type !== proto.Message.ProtocolMessage.Type.MESSAGE_EDIT || !editProtocol.editedMessage) {
-				logger?.warn({ targetMessageId: target.id }, 'decrypted MESSAGE_EDIT payload did not contain an edit')
-				return
-			}
-
-			const editedMessage: WAMessage = {
-				key: {
-					...targetKey,
-					id: editProtocol.key?.id || target.id,
-					// The update's primary key belongs to the ORIGINAL message.
-					// Preserve the actual editor separately so consumers never
-					// mistake the original author's fromMe/participant for the editor.
-					editActorJid: jidNormalizedUser(editorJid),
-					editActorFromMe: !!message.key.fromMe,
-					editActorPushName: message.pushName || undefined
-				},
-				message: {},
-				messageTimestamp: message.messageTimestamp
-			}
-			cleanMessage(editedMessage, creds.me!.id, creds.me!.lid!)
-			ev.emit('messages.update', [
-				{
-					key: editedMessage.key,
-					update: {
-						message: { editedMessage: { message: editProtocol.editedMessage } },
-						messageTimestamp: editProtocol.timestampMs
-							? Math.floor(toNumber(editProtocol.timestampMs) / 1000)
-							: message.messageTimestamp
+					if (Object.prototype.hasOwnProperty.call(contextInfo, 'disappearingMode') && contextInfo.disappearingMode) {
+						chat.disappearingMode = contextInfo.disappearingMode
 					}
 				}
-			])
-
-			logger?.debug({ targetMessageId: editedMessage.key.id }, 'decrypted encrypted WhatsApp message edit')
-		} catch (err) {
-			logger?.warn({ err, targetMessageId: target.id }, 'failed to decrypt encrypted WhatsApp MESSAGE_EDIT')
+			}
 		}
-
-		return
-	}
-
-	// unarchive chat if it's a real message, or someone reacted to our message
-	// and we've the unarchive chats setting on
-	if ((isRealMsg || content?.reactionMessage?.key?.fromMe) && accountSettings?.unarchiveChats) {
-		chat.archived = false
-		chat.readOnly = false
-	}
 
 		// unarchive chat if it's a real message, or someone reacted to our message
 		// and we've the unarchive chats setting on
@@ -691,6 +687,7 @@ export const processMessage = async (
 						}
 
 						await storeTcTokensFromHistorySync(data.chats, signalRepository, keyStore, logger)
+						messageSecretStore?.rememberMessages(data.messages)
 
 						ev.emit('messaging-history.set', {
 							...data,
@@ -727,6 +724,11 @@ export const processMessage = async (
 
 					break
 				case proto.Message.ProtocolMessage.Type.REVOKE:
+					// WhatsApp Web drops the secret of a revoked message (WAWebDBProcessRevokeMsgs)
+					if (messageSecretStore && protocolMsg.key?.id) {
+						void messageSecretStore.forget([getRevokedMessageKey(message.key, protocolMsg.key, creds)])
+					}
+
 					ev.emit('messages.update', [
 						{
 							key: {
@@ -742,6 +744,17 @@ export const processMessage = async (
 						ephemeralSettingTimestamp: toNumber(message.messageTimestamp),
 						ephemeralExpiration: protocolMsg.ephemeralExpiration || null
 					})
+					break
+				case proto.Message.ProtocolMessage.Type.EPHEMERAL_SYNC_RESPONSE:
+					// WAWebEphemeralSyncResponse only applies ESR to 1:1 chats, not groups.
+					if (chat.id && !isJidGroup(chat.id)) {
+						Object.assign(chat, {
+							ephemeralSettingTimestamp: toNumber(protocolMsg.ephemeralSettingTimestamp || message.messageTimestamp),
+							ephemeralExpiration: protocolMsg.ephemeralExpiration || null,
+							...(protocolMsg.disappearingMode ? { disappearingMode: protocolMsg.disappearingMode } : {})
+						})
+					}
+
 					break
 				case proto.Message.ProtocolMessage.Type.PEER_DATA_OPERATION_REQUEST_RESPONSE_MESSAGE:
 					const response = protocolMsg.peerDataOperationRequestResponseMessage!
@@ -779,12 +792,19 @@ export const processMessage = async (
 										cachedData.messageTimestamp = webMessageInfo.messageTimestamp
 									}
 
+									//eslint-disable-next-line max-depth
+									if (!cachedData.pushName && webMessageInfo.pushName) {
+										cachedData.pushName = webMessageInfo.pushName
+									}
+
 									finalMsg = cachedData as WAMessage
 								} else {
 									finalMsg = webMessageInfo as WAMessage
+									cleanMessage(finalMsg, meId, creds.me?.lid || '')
 								}
 
 								logger?.debug({ msgId, requestId: response.stanzaId }, 'received placeholder resend')
+								messageSecretStore?.rememberMessages([finalMsg])
 
 								ev.emit('messages.upsert', {
 									messages: [finalMsg],
@@ -799,14 +819,6 @@ export const processMessage = async (
 
 					break
 				case proto.Message.ProtocolMessage.Type.MESSAGE_EDIT:
-					if (!protocolMsg.key?.id) {
-						logger?.warn(
-							{ msgId: message.key.id, remoteJid: message.key.remoteJid },
-							'received legacy MESSAGE_EDIT without a target message ID; skipping malformed update'
-						)
-						break
-					}
-
 					ev.emit('messages.update', [
 						{
 							// flip the sender / fromMe properties because they're in the perspective of the sender
@@ -826,10 +838,11 @@ export const processMessage = async (
 					break
 				case proto.Message.ProtocolMessage.Type.GROUP_MEMBER_LABEL_CHANGE:
 					const labelAssociationMsg = protocolMsg.memberLabel
-					if (labelAssociationMsg?.label) {
+					// an empty label means the member removed their tag (WA Web handles any memberLabel)
+					if (labelAssociationMsg) {
 						ev.emit('group.member-tag.update', {
 							groupId: chat.id!,
-							label: labelAssociationMsg.label,
+							label: labelAssociationMsg.label ?? '',
 							participant: message.key.participant!,
 							participantAlt: message.key.participantAlt!,
 							messageTimestamp: Number(message.messageTimestamp)
@@ -838,25 +851,9 @@ export const processMessage = async (
 
 					break
 				case proto.Message.ProtocolMessage.Type.LID_MIGRATION_MAPPING_SYNC:
-					const encodedPayload = protocolMsg.lidMigrationMappingSyncMessage?.encodedMappingPayload!
-					const { pnToLidMappings, chatDbMigrationTimestamp } =
-						proto.LIDMigrationMappingSyncPayload.decode(encodedPayload)
-					logger?.debug(
-						{ pnToLidMappings, chatDbMigrationTimestamp },
-						'got lid mappings and chat db migration timestamp'
-					)
-					const pairs = []
-					for (const { pn, latestLid, assignedLid } of pnToLidMappings) {
-						const lid = latestLid || assignedLid
-						pairs.push({ lid: `${lid}@lid`, pn: `${pn}@s.whatsapp.net` })
-					}
-
-					await signalRepository.lidMapping.storeLIDPNMappings(pairs)
-					if (pairs.length) {
-						for (const { pn, lid } of pairs) {
-							await signalRepository.migrateSession(pn, lid)
-						}
-					}
+					// WAWebHandleMsgProcess drops it: client-to-LID migration is no longer supported
+					logger?.debug({ msgId: message.key.id }, 'ignoring LID migration mapping sync, no longer supported')
+					break
 			}
 		} else if (content?.reactionMessage) {
 			const reaction: proto.IReaction = {
@@ -870,7 +867,15 @@ export const processMessage = async (
 				}
 			])
 		} else if (getMessageAddonKind(content)) {
-			await processMessageAddon(message, { ev, creds, signalRepository, getMessage, logger, upsertType })
+			await processMessageAddon(message, {
+				ev,
+				creds,
+				signalRepository,
+				getMessage,
+				logger,
+				upsertType,
+				messageSecretStore
+			})
 		} else if (message.messageStubType) {
 			const jid = message.key?.remoteJid!
 			//let actor = whatsappID (message.participant)

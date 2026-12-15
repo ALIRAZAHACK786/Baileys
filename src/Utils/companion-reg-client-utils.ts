@@ -24,9 +24,7 @@ const BROWSER_TO_COMPANION_WEB_CLIENT: Record<string, CompanionWebClientType> = 
 
 export const getCompanionWebClientType = (browser: WABrowserDescription): CompanionWebClientType => {
 	const [os, browserName] = browser
-	// Android identities carry the browser name in the OS slot
-	// (['Chrome', 'Android', '15']), so look the client type up from there
-	const name = browserName.toLocaleLowerCase().includes('android') ? os : browserName
+	const name = browserName
 	if (name === 'Desktop') {
 		return os === 'Windows' ? CompanionWebClientType.UWP : CompanionWebClientType.ELECTRON
 	}
@@ -36,6 +34,29 @@ export const getCompanionWebClientType = (browser: WABrowserDescription): Compan
 
 export const getCompanionPlatformId = (browser: WABrowserDescription): string => {
 	return getCompanionWebClientType(browser).toString()
+}
+
+/** OS names WhatsApp is known to accept in `companion_platform_display`. */
+const PAIRING_CODE_OS = ['Mac OS', 'Windows', 'Ubuntu']
+
+/**
+ * The platform fields of a pairing code request. WhatsApp answers it with bad-request when the display
+ * has a custom app name, so those fall back to `Chrome` and `Mac OS`. The linked device keeps the
+ * configured name, which is sent separately in the registration.
+ */
+export const getPairingCodePlatform = (browser: WABrowserDescription): { id: string; display: string } => {
+	const [os, browserName] = browser
+	// [name, 'Android', ''] is the Android companion, not a web browser
+	if (browserName.toLowerCase().includes('android')) {
+		return { id: getCompanionPlatformId(browser), display: `${browserName} (${os})` }
+	}
+
+	const name =
+		browserName === 'Desktop' || Object.keys(BROWSER_TO_COMPANION_WEB_CLIENT).includes(browserName)
+			? browserName
+			: 'Chrome'
+	const knownOs = PAIRING_CODE_OS.includes(os) ? os : 'Mac OS'
+	return { id: getCompanionPlatformId([knownOs, name, browser[2]]), display: `${name} (${knownOs})` }
 }
 
 export const buildPairingQRData = (

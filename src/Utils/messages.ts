@@ -31,6 +31,15 @@ import { WAMessageStatus, WAProto } from '../Types'
 import { isJidGroup, isJidNewsletter, isJidStatusBroadcast, jidNormalizedUser } from '../WABinary'
 import { sha256 } from './crypto'
 import { generateMessageIDV2, getKeyAuthor, unixTimestampSeconds } from './generics'
+import { hasGroupStatusWrapper, isGroupStatusAddon, wrapGroupStatusMessage } from './group-status'
+import {
+	buildButtonsMessage,
+	buildInteractiveMessage,
+	buildListMessage,
+	buildNativeFlowResponse,
+	buildTemplateMessage,
+	type InteractiveMediaPreparer
+} from './interactive-messages'
 import type { ILogger } from './logger'
 import {
 	downloadContentFromMessage,
@@ -39,10 +48,14 @@ import {
 	getAudioDuration,
 	getAudioWaveform,
 	getRawMediaUploadData,
+	getVideoMetadata,
+	isAnimatedWebp,
+	isAnimatedWebpFile,
 	type MediaDownloadOptions
 } from './messages-media'
 import { registerNewsletterMediaHandle } from './newsletter-media'
 import { shouldIncludeReportingToken } from './reporting-utils'
+import { canCarryStickerSound, readStickerSound, wrapSoundSticker } from './sticker-sound'
 
 type ExtractByKey<T, K extends PropertyKey> = T extends Record<K, any> ? T : never
 type RequireKey<T, K extends keyof T> = T & {
@@ -65,6 +78,7 @@ type MediaUploadData = {
 	height?: number
 	waveform?: Uint8Array
 	backgroundArgb?: number
+	isAnimated?: boolean
 }
 
 const MIMETYPE_MAP: { [T in MediaType]?: string } = {
@@ -177,23 +191,84 @@ export const prepareWAMessageMedia = async (
 		}
 	}
 
+	const requiresDurationComputation = mediaType === 'audio' && typeof uploadData.seconds === 'undefined'
+	const requiresThumbnailComputation =
+		(mediaType === 'image' || mediaType === 'video') && typeof uploadData['jpegThumbnail'] === 'undefined'
+	const requiresWaveformProcessing =
+		mediaType === 'audio' && uploadData.ptt === true && typeof uploadData.waveform === 'undefined'
+	const requiresAudioBackground = options.backgroundColor && mediaType === 'audio' && uploadData.ptt === true
+	// without these the recipient sees no duration & a guessed bubble shape until the video downloads
+	const requiresVideoMetadata =
+		mediaType === 'video' &&
+		(typeof uploadData.seconds === 'undefined' ||
+			typeof uploadData.width === 'undefined' ||
+			typeof uploadData.height === 'undefined')
+	// WA Web sets isAnimated from the file (WAWebStickerUtils); callers rarely know to pass it
+	let requiresAnimationDetection = mediaType === 'sticker' && typeof uploadData.isAnimated === 'undefined'
+	if (requiresAnimationDetection && Buffer.isBuffer(uploadData.media)) {
+		uploadData.isAnimated = isAnimatedWebp(uploadData.media)
+		requiresAnimationDetection = false
+	}
+
+	/** Fills in what the receiving client needs to render the media and the caller left out */
+	const addMediaMetadata = async (filePath: string) => {
+		try {
+			if (requiresThumbnailComputation) {
+				const { thumbnail, originalImageDimensions } = await generateThumbnail(
+					filePath,
+					mediaType as 'image' | 'video',
+					options
+				)
+				uploadData.jpegThumbnail = thumbnail
+				if (originalImageDimensions) {
+					uploadData.width ??= originalImageDimensions.width
+					uploadData.height ??= originalImageDimensions.height
+					logger?.debug('set dimensions')
+				}
+
+				logger?.debug('generated thumbnail')
+			}
+
+			if (requiresDurationComputation) {
+				uploadData.seconds = await getAudioDuration(filePath)
+				logger?.debug('computed audio duration')
+			}
+
+			if (requiresVideoMetadata) {
+				const metadata = await getVideoMetadata(filePath)
+				if (metadata) {
+					uploadData.seconds ??= metadata.seconds
+					// keep caller-provided dimensions together rather than mixing them with the file's
+					if (typeof uploadData.width === 'undefined' && typeof uploadData.height === 'undefined') {
+						uploadData.width = metadata.width
+						uploadData.height = metadata.height
+					}
+
+					logger?.debug({ metadata }, 'read video metadata')
+				}
+			}
+
+			if (requiresWaveformProcessing) {
+				uploadData.waveform = await getAudioWaveform(filePath, logger)
+				logger?.debug('processed waveform')
+			}
+
+			if (requiresAudioBackground) {
+				uploadData.backgroundArgb = await assertColor(options.backgroundColor)
+				logger?.debug('computed backgroundColor audio status')
+			}
+
+			if (requiresAnimationDetection) {
+				uploadData.isAnimated = await isAnimatedWebpFile(filePath)
+				logger?.debug({ isAnimated: uploadData.isAnimated }, 'detected sticker animation')
+			}
+		} catch (error) {
+			logger?.warn({ trace: (error as any).stack }, 'failed to obtain extra info')
+		}
+	}
+
 	if (isNewsletter) {
-		logger?.info({ key: cacheableKey }, 'Preparing raw media for newsletter')
-		// Newsletter media is NOT encrypted: the official client uploads raw
-		// bytes to the /newsletter/* paths and the message carries no
-		// mediaKey or fileEncSha256 (whatsmeow UploadNewsletter). The upload
-		// response carries a `handle` that must be sent as the `media_id`
-		// attribute on the <message> stanza — without it the post appears
-		// but the media never plays. The handle is registered on the media
-		// payload object (Utils/newsletter-media) for relayMessage to pick
-		// up; duration / waveform / thumbnail are computed from the raw
-		// file like the normal path does.
-		const requiresDurationComputation = mediaType === 'audio' && typeof uploadData.seconds === 'undefined'
-		const requiresThumbnailComputation =
-			(mediaType === 'image' || mediaType === 'video') && typeof uploadData['jpegThumbnail'] === 'undefined'
-		const requiresWaveformProcessing =
-			mediaType === 'audio' && uploadData.ptt === true && typeof uploadData.waveform === 'undefined'
-		const requiresAudioBackground = options.backgroundColor && mediaType === 'audio' && uploadData.ptt === true
+		logger?.info('Preparing raw media for newsletter')
 		const { filePath, fileSha256, fileLength } = await getRawMediaUploadData(
 			uploadData.media,
 			options.mediaTypeOverride || mediaType,
@@ -207,78 +282,34 @@ export const prepareWAMessageMedia = async (
 			uploadType = 'ptt'
 		}
 
-		const fileSha256B64 = fileSha256.toString('base64')
-		let mediaUrl: string | undefined
-		let directPath: string | undefined
-		let thumbnailDirectPath: string | undefined
-		let thumbnailSha256: string | undefined
-		let handle: string | undefined
+		// channel media is sent unencrypted, so the uploaded file is the original
+		const metadata = addMediaMetadata(filePath)
+		let upload: Awaited<ReturnType<WAMediaUploadFunction>>
 		try {
-			const result = await options.upload(filePath, {
-				fileEncSha256B64: fileSha256B64,
+			upload = await options.upload(filePath, {
+				fileEncSha256B64: fileSha256.toString('base64'),
 				mediaType: uploadType,
 				timeoutMs: options.mediaUploadTimeoutMs,
 				newsletter: true
 			})
-			mediaUrl = result.mediaUrl
-			directPath = result.directPath
-			thumbnailDirectPath = result.thumbnailDirectPath
-			thumbnailSha256 = result.thumbnailSha256
-			handle = result.handle
-			if (!handle) {
-				logger?.warn({ mediaType, cacheableKey }, 'newsletter upload returned no media handle')
-			}
-
-			logger?.debug({ mediaType, cacheableKey }, 'uploaded newsletter media')
-
-			try {
-				if (requiresThumbnailComputation) {
-					// mediaType narrows to 'image' | 'video' via requiresThumbnailComputation (same as normal path)
-					const { thumbnail, originalImageDimensions } = await generateThumbnail(
-						filePath,
-						mediaType as 'image' | 'video',
-						options
-					)
-					uploadData.jpegThumbnail = thumbnail
-					if (!uploadData.width && originalImageDimensions) {
-						uploadData.width = originalImageDimensions.width
-						uploadData.height = originalImageDimensions.height
-						logger?.debug('set dimensions')
-					}
-
-					logger?.debug('generated thumbnail')
-				}
-
-				if (requiresDurationComputation) {
-					uploadData.seconds = await getAudioDuration(filePath)
-					logger?.debug('computed audio duration')
-				}
-
-				if (requiresWaveformProcessing) {
-					uploadData.waveform = await getAudioWaveform(filePath, logger)
-					logger?.debug('processed waveform')
-				}
-
-				if (requiresAudioBackground) {
-					uploadData.backgroundArgb = await assertColor(options.backgroundColor)
-					logger?.debug('computed backgroundColor audio status')
-				}
-			} catch (error) {
-				logger?.warn({ trace: (error as Error).stack }, 'failed to obtain extra info')
-			}
 		} finally {
+			// addMediaMetadata never rejects; let it finish reading the file before it is removed
+			await metadata
 			await fs.unlink(filePath).catch(err => logger?.warn({ err }, 'failed to remove temporary newsletter media'))
 		}
 
+		const { mediaUrl, directPath, handle, thumbnailDirectPath, thumbnailSha256 } = upload
 		const obj = WAProto.Message.fromObject({
 			// todo: add more support here
 			[`${mediaType}Message`]: MessageTypeProto[mediaType as keyof typeof MessageTypeProto].fromObject({
-				url: mediaUrl?.startsWith('http') ? mediaUrl : undefined,
+				url: mediaUrl,
 				directPath,
 				fileSha256,
 				fileLength,
-				thumbnailDirectPath,
-				thumbnailSha256: thumbnailSha256 ? Buffer.from(thumbnailSha256, 'base64') : undefined,
+				// channel previews load this server-generated thumbnail (WAWebGenerateImageMessageProto)
+				...(thumbnailDirectPath && thumbnailSha256
+					? { thumbnailDirectPath, thumbnailSha256: Buffer.from(thumbnailSha256, 'base64') }
+					: {}),
 				...uploadData,
 				media: undefined
 			})
@@ -304,13 +335,12 @@ export const prepareWAMessageMedia = async (
 		return obj
 	}
 
-	const requiresDurationComputation = mediaType === 'audio' && typeof uploadData.seconds === 'undefined'
-	const requiresThumbnailComputation =
-		(mediaType === 'image' || mediaType === 'video') && typeof uploadData['jpegThumbnail'] === 'undefined'
-	const requiresWaveformProcessing =
-		mediaType === 'audio' && uploadData.ptt === true && typeof uploadData.waveform === 'undefined'
-	const requiresAudioBackground = options.backgroundColor && mediaType === 'audio' && uploadData.ptt === true
-	const requiresOriginalForSomeProcessing = requiresDurationComputation || requiresThumbnailComputation
+	const requiresOriginalForSomeProcessing =
+		requiresDurationComputation ||
+		requiresThumbnailComputation ||
+		requiresWaveformProcessing ||
+		requiresVideoMetadata ||
+		requiresAnimationDetection
 	const { mediaKey, encFilePath, originalFilePath, fileEncSha256, fileSha256, fileLength } = await encryptedStream(
 		uploadData.media,
 		options.mediaTypeOverride || mediaType,
@@ -322,53 +352,18 @@ export const prepareWAMessageMedia = async (
 	)
 
 	const fileEncSha256B64 = fileEncSha256.toString('base64')
-	const [{ mediaUrl, directPath }] = await Promise.all([
-		(async () => {
-			const result = await options.upload(encFilePath, {
-				fileEncSha256B64,
-				mediaType,
-				timeoutMs: options.mediaUploadTimeoutMs
-			})
-			logger?.debug({ mediaType, cacheableKey }, 'uploaded media')
-			return result
-		})(),
-		(async () => {
-			try {
-				if (requiresThumbnailComputation) {
-					const { thumbnail, originalImageDimensions } = await generateThumbnail(
-						originalFilePath!,
-						mediaType as 'image' | 'video',
-						options
-					)
-					uploadData.jpegThumbnail = thumbnail
-					if (!uploadData.width && originalImageDimensions) {
-						uploadData.width = originalImageDimensions.width
-						uploadData.height = originalImageDimensions.height
-						logger?.debug('set dimensions')
-					}
-
-					logger?.debug('generated thumbnail')
-				}
-
-				if (requiresDurationComputation) {
-					uploadData.seconds = await getAudioDuration(originalFilePath!)
-					logger?.debug('computed audio duration')
-				}
-
-				if (requiresWaveformProcessing) {
-					uploadData.waveform = await getAudioWaveform(originalFilePath!, logger)
-					logger?.debug('processed waveform')
-				}
-
-				if (requiresAudioBackground) {
-					uploadData.backgroundArgb = await assertColor(options.backgroundColor)
-					logger?.debug('computed backgroundColor audio status')
-				}
-			} catch (error) {
-				logger?.warn({ trace: (error as any).stack }, 'failed to obtain extra info')
-			}
-		})()
-	]).finally(async () => {
+	const metadata = addMediaMetadata(originalFilePath!)
+	const { mediaUrl, directPath } = await (async () => {
+		const result = await options.upload(encFilePath, {
+			fileEncSha256B64,
+			mediaType,
+			timeoutMs: options.mediaUploadTimeoutMs
+		})
+		logger?.debug({ mediaType, cacheableKey }, 'uploaded media')
+		return result
+	})().finally(async () => {
+		// addMediaMetadata never rejects; let it finish reading the original before it is removed
+		await metadata
 		try {
 			await fs.unlink(encFilePath)
 			if (originalFilePath) {
@@ -481,7 +476,18 @@ export const generateWAMessageContent = async (
 	options: MessageContentGenerationOptions
 ) => {
 	let m: WAMessageContent = {}
-	if (hasNonNullishProperty(message, 'text')) {
+	const prepareInteractiveMedia: InteractiveMediaPreparer = media => prepareWAMessageMedia(media, options)
+	if (hasNonNullishProperty(message, 'interactive')) {
+		m.interactiveMessage = await buildInteractiveMessage(message.interactive, prepareInteractiveMedia, options.logger)
+	} else if (hasNonNullishProperty(message, 'replyButtons')) {
+		m.buttonsMessage = await buildButtonsMessage(message.replyButtons, prepareInteractiveMedia)
+	} else if (hasNonNullishProperty(message, 'template')) {
+		m.templateMessage = await buildTemplateMessage(message.template, prepareInteractiveMedia)
+	} else if (hasNonNullishProperty(message, 'list')) {
+		m.listMessage = buildListMessage(message.list)
+	} else if (hasNonNullishProperty(message, 'nativeFlowResponse')) {
+		m.interactiveResponseMessage = buildNativeFlowResponse(message.nativeFlowResponse)
+	} else if (hasNonNullishProperty(message, 'text')) {
 		const extContent = { text: message.text } as WATextMessage
 
 		let urlInfo = message.linkPreview
@@ -535,7 +541,21 @@ export const generateWAMessageContent = async (
 			message.react.senderTimestampMs = Date.now()
 		}
 
-		m.reactionMessage = WAProto.Message.ReactionMessage.create(message.react)
+		const react =
+			options.jid && isJidStatusBroadcast(options.jid) && message.react.key
+				? {
+						...message.react,
+						key: {
+							...message.react.key,
+							remoteJid: message.react.key.remoteJid || options.jid,
+							...(message.react.key.participant
+								? { participant: jidNormalizedUser(message.react.key.participant) }
+								: {})
+						}
+					}
+				: message.react
+
+		m.reactionMessage = WAProto.Message.ReactionMessage.create(react)
 	} else if (hasNonNullishProperty(message, 'delete')) {
 		m.protocolMessage = {
 			key: message.delete,
@@ -586,7 +606,8 @@ export const generateWAMessageContent = async (
 				m.templateButtonReplyMessage = {
 					selectedDisplayText: message.buttonReply.displayText,
 					selectedId: message.buttonReply.id,
-					selectedIndex: message.buttonReply.index
+					selectedIndex: message.buttonReply.index,
+					selectedCarouselCardIndex: message.buttonReply.carouselCardIndex
 				}
 				break
 			case 'plain':
@@ -710,6 +731,19 @@ export const generateWAMessageContent = async (
 				initiatedByMe: true
 			}
 		}
+	} else if (hasNonNullishProperty(message, 'sticker') && message.sound) {
+		const { sound, ...sticker } = message
+		if (!canCarryStickerSound(options.jid)) {
+			throw new Boom('Stickers with sound cannot be sent to channels, statuses or bots', { statusCode: 400 })
+		}
+
+		const { audio, ...soundInfo } = await readStickerSound(sound, options.options)
+		const [prepared, { audioMessage }] = await Promise.all([
+			prepareWAMessageMedia(sticker, options),
+			prepareWAMessageMedia({ audio, ...soundInfo }, options)
+		])
+		prepared.stickerMessage!.audioMessage = audioMessage
+		m = prepared
 	} else {
 		m = await prepareWAMessageMedia(message, options)
 	}
@@ -762,6 +796,13 @@ export const generateWAMessageContent = async (
 		}
 	}
 
+	if (m.stickerMessage?.audioMessage && !canCarryStickerSound(options.jid)) {
+		// only a forward gets here; WA Web forwards the sticker without its sound
+		delete m.stickerMessage.audioMessage
+	}
+
+	m = wrapSoundSticker(m)
+
 	if (hasOptionalProperty(message, 'albumParentKey') && !!message.albumParentKey) {
 		m.messageContextInfo = {
 			...m.messageContextInfo,
@@ -804,23 +845,49 @@ export const generateWAMessageFromContent = (
 	}
 
 	const innerMessage = normalizeMessageContent(message)!
-	const key = getContentType(innerMessage)! as Exclude<keyof proto.IMessage, 'conversation'>
 	const timestamp = unixTimestampSeconds(options.timestamp)
 	const { quoted, userJid } = options
 
-	if (quoted && !isJidNewsletter(jid)) {
-		const participant = quoted.key.fromMe
-			? userJid // TODO: Add support for LIDs
-			: quoted.participant || quoted.key.participant || quoted.key.remoteJid
+	const isNewsletter = isJidNewsletter(jid)
+	const quotedChat = quoted?.key.remoteJid
+	// WA Web only lets a channel post quote the same channel, so a quote from another chat is left out
+	const canQuote = !isNewsletter || !quotedChat || jidNormalizedUser(quotedChat) === jidNormalizedUser(jid)
+
+	// plain text has nowhere to carry the quote, so send it as extended text like sendMessage does
+	if (quoted && canQuote && typeof innerMessage.conversation === 'string') {
+		innerMessage.extendedTextMessage = { text: innerMessage.conversation }
+		delete innerMessage.conversation
+	}
+
+	const key = getContentType(innerMessage)! as Exclude<keyof proto.IMessage, 'conversation'>
+
+	if (quoted && canQuote) {
+		// WAWebMsgModelUtils.getQuotedParticipantForContextInfo sets participant to the channel JID for channel posts,
+		// and WAWebNewsletterSendMsgActionUtils.validateMsgDataForMsgSend rejects any other participant.
+		const participant = isNewsletter
+			? jid
+			: isJidNewsletter(quotedChat ?? undefined)
+				? quotedChat
+				: quoted.key.fromMe
+					? userJid // TODO: Add support for LIDs
+					: quoted.participant || quoted.key.participant || quoted.key.remoteJid
 
 		let quotedMsg = normalizeMessageContent(quoted.message)!
 		const msgType = getContentType(quotedMsg)!
 		// strip any redundant properties
 		quotedMsg = proto.Message.create({ [msgType]: quotedMsg[msgType] })
 
+		// copy the quoted payload so stripping its context leaves the caller's message as it was
 		const quotedContent = quotedMsg[msgType]
 		if (typeof quotedContent === 'object' && quotedContent && 'contextInfo' in quotedContent) {
-			delete quotedContent.contextInfo
+			const copy = { ...quotedContent }
+			delete copy.contextInfo
+			quotedMsg = proto.Message.create({ [msgType]: copy })
+		}
+
+		// WA Web quotes a sound sticker without its sound (WAWebStickersGenerateStickerMessageProto)
+		if (quotedMsg.stickerMessage?.audioMessage) {
+			quotedMsg.stickerMessage = { ...quotedMsg.stickerMessage, audioMessage: undefined }
 		}
 
 		const contextInfo: proto.IContextInfo =
@@ -829,10 +896,14 @@ export const generateWAMessageFromContent = (
 		contextInfo.stanzaId = quoted.key.id
 		contextInfo.quotedMessage = quotedMsg
 
-		// if a participant is quoted, then it must be a group
-		// hence, remoteJid of group must also be entered
-		if (jid !== quoted.key.remoteJid) {
-			contextInfo.remoteJid = quoted.key.remoteJid
+		// WAWebMsgModel.msgContextInfo only sets remoteJid when the quote comes from another chat
+		// (a group or status quoted in a private reply). A device suffix or the LID/PN alias of
+		// the same 1:1 chat is not another chat, and mobile clients drop the quote when it is set.
+		const isSameChat = [quotedChat, quoted.key.remoteJidAlt].some(
+			chat => !!chat && jidNormalizedUser(chat) === jidNormalizedUser(jid)
+		)
+		if (quotedChat && !isSameChat) {
+			contextInfo.remoteJid = quotedChat
 		}
 
 		if (contextInfo && innerMessage[key]) {
@@ -859,6 +930,16 @@ export const generateWAMessageFromContent = (
 		}
 	}
 
+	// an already wrapped post (e.g. a stored one being regenerated) is still a post, not an addon
+	const isGroupStatusPost = !!options.groupStatus && (hasGroupStatusWrapper(message) || !isGroupStatusAddon(message))
+	if (options.groupStatus) {
+		if (!isJidGroup(jid)) {
+			throw new Boom('Group statuses can only be sent to a group', { statusCode: 400 })
+		}
+
+		message = wrapGroupStatusMessage(message)
+	}
+
 	message = WAProto.Message.create(message)
 
 	const messageJSON = {
@@ -873,7 +954,12 @@ export const generateWAMessageFromContent = (
 		participant: isJidGroup(jid) || isJidStatusBroadcast(jid) ? userJid : undefined, // TODO: Add support for LIDs
 		status: WAMessageStatus.PENDING
 	}
-	return WAProto.WebMessageInfo.fromObject(messageJSON) as WAMessage
+	const fullMessage = WAProto.WebMessageInfo.fromObject(messageJSON) as WAMessage
+	if (isGroupStatusPost) {
+		fullMessage.isGroupStatus = true
+	}
+
+	return fullMessage
 }
 
 export const generateWAMessage = async (jid: string, content: AnyMessageContent, options: MessageGenerationOptions) => {
@@ -926,7 +1012,9 @@ export const normalizeMessageContent = (content: WAMessageContent | null | undef
 			message?.associatedChildMessage ||
 			message?.pollCreationOptionImageMessage ||
 			message?.groupStatusMessage ||
-			message?.groupStatusMessageV2
+			message?.groupStatusMessageV2 ||
+			// sound stickers: a stickerMessage carrying an audioMessage, wrapped so older clients skip it
+			message?.audioStickerMessage
 		)
 	}
 }
@@ -1055,6 +1143,8 @@ export function getAggregateVotesInPollMessage(
 		message?.pollCreationMessage?.options ||
 		message?.pollCreationMessageV2?.options ||
 		message?.pollCreationMessageV3?.options ||
+		message?.pollCreationMessageV5?.options ||
+		message?.pollCreationMessageV6?.options ||
 		[]
 	const voteHashMap = opts.reduce(
 		(acc, opt) => {
@@ -1165,11 +1255,9 @@ export const downloadMediaMessage = async <Type extends 'buffer' | 'stream'>(
 	ctx?: DownloadMediaMessageContext
 ) => {
 	const result = await downloadMsg().catch(async error => {
-		if (
-			ctx &&
-			typeof error?.status === 'number' && // treat errors with status as HTTP failures requiring reupload
-			REUPLOAD_REQUIRED_STATUS.includes(error.status as number)
-		) {
+		// the media fetch throws a Boom, which carries the HTTP status on output.statusCode
+		const status = error?.output?.statusCode ?? error?.status
+		if (ctx && typeof status === 'number' && REUPLOAD_REQUIRED_STATUS.includes(status)) {
 			ctx.logger.info({ key: message.key }, 'sending reupload media request...')
 			// request reupload
 			message = await ctx.reuploadRequest(message)

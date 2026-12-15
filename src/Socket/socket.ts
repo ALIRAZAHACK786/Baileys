@@ -9,6 +9,8 @@ import {
 	INITIAL_PREKEY_COUNT,
 	MIN_PREKEY_COUNT,
 	NOISE_WA_HEADER,
+	OFFLINE_BATCH_DEBOUNCE_MS,
+	OFFLINE_BATCH_SIZE,
 	PROCESSABLE_HISTORY_TYPES,
 	TimeMs,
 	UPLOAD_TIMEOUT
@@ -42,9 +44,9 @@ import {
 	generateMdTagPrefix,
 	generateRegistrationNode,
 	getCodeFromWSError,
-	getCompanionPlatformId,
 	getErrorCodeFromStreamError,
 	getNextPreKeysNode,
+	getPairingCodePlatform,
 	makeEventBuffer,
 	makeNoiseHandler,
 	promiseTimeout,
@@ -121,14 +123,16 @@ export const makeSocket = (config: SocketConfig) => {
 		)
 	}
 
-	const url = typeof waWebSocketUrl === 'string' ? new URL(waWebSocketUrl) : waWebSocketUrl
+	const url = new URL(waWebSocketUrl)
 
 	if (config.mobile || url.protocol === 'tcp:') {
 		throw new Boom('Mobile API is not supported anymore', { statusCode: DisconnectReason.loggedOut })
 	}
 
-	if (url.protocol === 'wss' && authState?.creds?.routingInfo) {
-		url.searchParams.append('ED', authState.creds.routingInfo.toString('base64url'))
+	// Only the default endpoint should inherit account routing data. Leave custom URLs untouched.
+	const route = authState?.creds?.routingInfo
+	if (url.href === 'wss://web.whatsapp.com/ws/chat' && Buffer.isBuffer(route) && route.length) {
+		url.searchParams.set('ED', route.toString('base64url'))
 	}
 
 	/**
@@ -389,7 +393,7 @@ export const makeSocket = (config: SocketConfig) => {
 		})
 		const digestNode = getBinaryNodeChild(res, 'digest')
 		if (!digestNode) {
-			await uploadPreKeys()
+			await uploadPreKeys(INITIAL_PREKEY_COUNT)
 			throw new Error('encrypt/get digest returned no digest node')
 		}
 	}
@@ -535,7 +539,15 @@ export const makeSocket = (config: SocketConfig) => {
 	let lastDateRecv: Date | undefined
 	let epoch = 1
 	let keepAliveReq: NodeJS.Timeout
+	let keepAliveGeneration = 0
 	let qrTimer: NodeJS.Timeout
+	/** re-renders the pairing QR on screen, set while a QR flow is live on this connection */
+	let refreshPairingQR: (() => void) | undefined
+	/** true between the offline_preview and the offline end marker of the current connection */
+	let offlineCatchUpActive = false
+	/** offline stanzas received since the last offline_batch request */
+	let offlineStanzasSinceRequest = 0
+	let offlineBatchTimer: NodeJS.Timeout | undefined
 	/** true once the current connection has ended (or before the first one starts) */
 	let closed = !autoConnect
 	let status: SocketStatus = 'idle'
@@ -549,18 +561,43 @@ export const makeSocket = (config: SocketConfig) => {
 	let closingPromise: Promise<void> | undefined
 	/** set once `end()` or `destroy()` starts */
 	let destroying = false
+	/**
+	 * Settles when the current connection's Noise handshake finishes (`finishInit`).
+	 * The raw WebSocket "open" event fires before that, and pairing-code IQs must
+	 * not be encrypted/sent until then. Recreated per connection in
+	 * `startConnection`, so a reconnect waits for its own handshake again.
+	 */
+	let connectionReady: { promise: Promise<void>; resolve: () => void; reject: (error: Error) => void } | undefined
+	/** true between the ws "open" event and the end of `validateConnection` */
+	let handshakeInFlight = false
 
-	// The raw WebSocket "open" event fires before the WhatsApp Noise handshake
-	// has completed. Pairing-code IQs must not be encrypted/sent until finishInit().
-	let resolveConnectionReady: (() => void) | undefined
-	let rejectConnectionReady: ((error: Error) => void) | undefined
-	const connectionReady = new Promise<void>((resolve, reject) => {
-		resolveConnectionReady = resolve
-		rejectConnectionReady = reject
-	})
-	// A socket may close before anyone requests a pairing code; avoid an
-	// unhandled rejection while preserving the rejection for later awaiters.
-	connectionReady.catch(() => {})
+	const newConnectionReady = () => {
+		let resolve!: () => void
+		let reject!: (error: Error) => void
+		const promise = new Promise<void>((res, rej) => {
+			resolve = res
+			reject = rej
+		})
+		// A socket may close before anyone requests a pairing code; avoid an
+		// unhandled rejection while preserving the rejection for later awaiters.
+		promise.catch(() => {})
+		connectionReady = { promise, resolve, reject }
+	}
+
+	const settleConnectionReady = (error?: Error) => {
+		const pending = connectionReady
+		connectionReady = undefined
+		handshakeInFlight = false
+		if (!pending) {
+			return
+		}
+
+		if (error) {
+			pending.reject(error)
+		} else {
+			pending.resolve()
+		}
+	}
 
 	/** run when a connection ends; the socket may connect again */
 	const connectionEndHandlers: Array<(error: Error | undefined) => void | Promise<void>> = []
@@ -608,6 +645,7 @@ export const makeSocket = (config: SocketConfig) => {
 
 	/** connection handshake */
 	const validateConnection = async () => {
+		handshakeInFlight = true
 		let helloMsg: proto.IHandshakeMessage = {
 			clientHello: { ephemeral: ephemeralKeyPair.public }
 		}
@@ -624,8 +662,9 @@ export const makeSocket = (config: SocketConfig) => {
 
 		const keyEnc = noise.processHandshake(handshake, creds.noiseKey)
 
+		const pendingPairing = creds.pairingCode && !creds.account && !creds.signalIdentities?.length
 		let node: proto.IClientPayload
-		if (!creds.me) {
+		if (!creds.me || pendingPairing) {
 			node = generateRegistrationNode(creds, config)
 			logger.info({ node }, 'not logged in, attempting registration...')
 		} else {
@@ -643,9 +682,7 @@ export const makeSocket = (config: SocketConfig) => {
 			}).finish()
 		)
 		await noise.finishInit()
-		resolveConnectionReady?.()
-		resolveConnectionReady = undefined
-		rejectConnectionReady = undefined
+		settleConnectionReady()
 		startKeepAliveRequest()
 	}
 
@@ -667,8 +704,15 @@ export const makeSocket = (config: SocketConfig) => {
 	// WAWeb has no time throttle here; the server drives uploads via PreKeyLow notifications.
 	let uploadPreKeysPromise: Promise<void> | null = null
 
-	/** generates and uploads a set of pre-keys to the server */
-	const uploadPreKeys = async (count = MIN_PREKEY_COUNT) => {
+	/**
+	 * Generates and uploads a batch of one-time pre-keys to the server.
+	 * Keys generated earlier but not yet uploaded are reused, so only the
+	 * shortfall up to `count` is generated. Defaults to the WA Web batch
+	 * size (`INITIAL_PREKEY_COUNT`, WAWebUploadPreKeysJob UPLOAD_KEYS_COUNT).
+	 * Only one upload runs at a time: a call made while one is in flight
+	 * waits for it instead of starting another.
+	 */
+	const uploadPreKeys = async (count = INITIAL_PREKEY_COUNT) => {
 		if (uploadPreKeysPromise) {
 			logger.debug('Pre-key upload already in progress, waiting for completion')
 			await uploadPreKeysPromise
@@ -766,16 +810,13 @@ export const makeSocket = (config: SocketConfig) => {
 
 	const uploadPreKeysToServerIfRequired = async () => {
 		try {
-			let count = 0
 			const preKeyCount = await getAvailablePreKeysOnServer()
-			if (preKeyCount === 0) count = INITIAL_PREKEY_COUNT
-			else count = MIN_PREKEY_COUNT
 			const { exists: currentPreKeyExists, currentPreKeyId } = await verifyCurrentPreKeyExists()
 
 			logger.info(`${preKeyCount} pre-keys found on server`)
 			logger.info(`Current prekey ID: ${currentPreKeyId}, exists in storage: ${currentPreKeyExists}`)
 
-			const lowServerCount = preKeyCount <= count
+			const lowServerCount = preKeyCount <= MIN_PREKEY_COUNT
 			const missingCurrentPreKey = !currentPreKeyExists && currentPreKeyId > 0
 
 			const shouldUpload = lowServerCount || missingCurrentPreKey
@@ -786,7 +827,8 @@ export const makeSocket = (config: SocketConfig) => {
 				if (missingCurrentPreKey) reasons.push(`current prekey ${currentPreKeyId} missing from storage`)
 
 				logger.info(`Uploading PreKeys due to: ${reasons.join(', ')}`)
-				await uploadPreKeys(count)
+				// Same batch as WA Web; un-uploaded keys are reused, only the shortfall is generated
+				await uploadPreKeys(INITIAL_PREKEY_COUNT)
 			} else {
 				logger.info(`PreKey validation passed - Server: ${preKeyCount}, Current prekey ${currentPreKeyId} exists`)
 			}
@@ -819,6 +861,10 @@ export const makeSocket = (config: SocketConfig) => {
 	const handleFrame = (frame: Uint8Array | BinaryNode) => {
 		// reset ping timeout
 		lastDateRecv = new Date()
+
+		if (!(frame instanceof Uint8Array)) {
+			noteOfflineStanza(frame)
+		}
 
 		let anyTriggered = false
 
@@ -909,6 +955,7 @@ export const makeSocket = (config: SocketConfig) => {
 		closed = false
 		status = 'connecting'
 		lastDateRecv = undefined
+		newConnectionReady()
 		ws.connect()
 
 		process.nextTick(() => {
@@ -937,13 +984,24 @@ export const makeSocket = (config: SocketConfig) => {
 
 		closed = true
 		status = 'closing'
+		// a pairing-code request waiting on this connection's handshake must not hang
+		settleConnectionReady(
+			error ??
+				new Boom('Connection closed before the WhatsApp handshake completed', {
+					statusCode: DisconnectReason.connectionClosed
+				})
+		)
 		logger.info({ trace: error?.stack, initiatedBy }, error ? 'connection errored' : 'connection closed')
 
 		let finishClosing!: () => void
 		closingPromise = new Promise<void>(resolve => (finishClosing = resolve))
 		try {
+			keepAliveGeneration += 1
 			clearInterval(keepAliveReq)
 			clearTimeout(qrTimer)
+			// the QR on screen belonged to this connection; the next one gets its own from pair-device
+			refreshPairingQR = undefined
+			stopOfflineCatchUp()
 
 			try {
 				await ws.close()
@@ -1141,18 +1199,22 @@ export const makeSocket = (config: SocketConfig) => {
 
 		const hadConnection = !closed
 		closed = true
-		if (rejectConnectionReady) {
-			rejectConnectionReady(
-				error || new Boom('Connection closed before the WhatsApp handshake completed', { statusCode: DisconnectReason.connectionClosed })
-			)
-			rejectConnectionReady = undefined
-		}
 		cancelReconnect()
 		status = 'closing'
+		// a pairing-code request waiting on this connection's handshake must not hang
+		settleConnectionReady(
+			error ??
+				new Boom('Connection closed before the WhatsApp handshake completed', {
+					statusCode: DisconnectReason.connectionClosed
+				})
+		)
 		logger.info({ trace: error?.stack }, error ? 'connection errored' : 'connection closed')
 
+		keepAliveGeneration += 1
 		clearInterval(keepAliveReq)
 		clearTimeout(qrTimer)
+		refreshPairingQR = undefined
+		stopOfflineCatchUp()
 
 		ws.removeAllListeners('close')
 		ws.removeAllListeners('open')
@@ -1213,8 +1275,10 @@ export const makeSocket = (config: SocketConfig) => {
 		})
 	}
 
-	const startKeepAliveRequest = () =>
-		(keepAliveReq = setInterval(() => {
+	const startKeepAliveRequest = () => {
+		clearInterval(keepAliveReq)
+		const generation = ++keepAliveGeneration
+		keepAliveReq = setInterval(() => {
 			if (!lastDateRecv) {
 				lastDateRecv = new Date()
 			}
@@ -1231,22 +1295,28 @@ export const makeSocket = (config: SocketConfig) => {
 				)
 			} else if (ws.isOpen) {
 				// if its all good, send a keep alive request
-				query({
+				const id = generateMessageTag()
+				const ping: BinaryNode = {
 					tag: 'iq',
-					attrs: {
-						id: generateMessageTag(),
-						to: S_WHATSAPP_NET,
-						type: 'get',
-						xmlns: 'w:p'
-					},
+					attrs: { id, to: S_WHATSAPP_NET, type: 'get', xmlns: 'w:p' },
 					content: [{ tag: 'ping', attrs: {} }]
-				}).catch(err => {
+				}
+				// Any reply shows the connection works, even an error one, so this doesn't use query()
+				Promise.all([waitForMessage(id, keepAliveIntervalMs + 5000), sendNode(ping)]).catch(err => {
 					logger.error({ trace: err.stack }, 'error in sending keep alive')
+					if (generation === keepAliveGeneration && !closed) {
+						void onConnectionEnd(
+							new Boom('Connection was lost', { statusCode: DisconnectReason.connectionLost }),
+							'transport'
+						)
+					}
 				})
 			} else {
 				logger.warn('keep alive called when WS not open')
 			}
-		}, keepAliveIntervalMs))
+		}, keepAliveIntervalMs)
+	}
+
 	/** i have no idea why this exists. pls enlighten me */
 	const sendPassiveIq = (tag: 'passive' | 'active') =>
 		query({
@@ -1287,23 +1357,51 @@ export const makeSocket = (config: SocketConfig) => {
 	}
 
 	const requestPairingCode = async (phoneNumber: string, customPairingCode?: string): Promise<string> => {
-		// Waiting for ws.open alone is insufficient: the Noise handshake may still
-		// be in progress, causing WhatsApp to ignore the companion registration IQ.
-		await connectionReady
 		const pairingCode = customPairingCode ?? bytesToCrockford(randomBytes(5))
 
 		if (customPairingCode && customPairingCode?.length !== 8) {
 			throw new Error('Custom pairing code must be exactly 8 chars')
 		}
 
-		authState.creds.pairingCode = pairingCode
+		// Waiting for ws.open alone is insufficient: the Noise handshake may still
+		// be in progress, causing WhatsApp to ignore the companion registration IQ.
+		// Only wait while a connection attempt is actually under way; with no
+		// connection in flight, the query below fails exactly as it did before.
+		// A rejection here leaves creds untouched, so no rollback is needed.
+		if (connectionReady && (ws.isConnecting || handshakeInFlight)) {
+			await connectionReady.promise
+		}
 
-		authState.creds.me = {
+		const previous = { me: authState.creds.me, pairingCode: authState.creds.pairingCode }
+		const me = {
 			id: jidEncode(phoneNumber, 's.whatsapp.net'),
 			name: '~'
 		}
+		authState.creds.pairingCode = pairingCode
+		authState.creds.me = me
 		ev.emit('creds.update', authState.creds)
-		await sendNode({
+		// companion_hello is an RPC in WA Web (WASmaxMdCompanionHelloRPC): wait for the reply,
+		// so a refused request (bad-request, rate-overlimit, ...) rejects instead of returning a code that can never link
+		try {
+			await sendCompanionHello(me.id, pairingCode)
+		} catch (error) {
+			// without this, the next connection would see creds.me and log in with credentials that were never registered.
+			// Leave the creds alone if a later call has replaced them.
+			if (authState.creds.pairingCode === pairingCode && authState.creds.me === me) {
+				authState.creds.pairingCode = previous.pairingCode
+				authState.creds.me = previous.me
+				ev.emit('creds.update', authState.creds)
+			}
+
+			throw error
+		}
+
+		return pairingCode
+	}
+
+	const sendCompanionHello = async (jid: string, pairingCode: string) => {
+		const platform = getPairingCodePlatform(browser)
+		return query({
 			tag: 'iq',
 			attrs: {
 				to: S_WHATSAPP_NET,
@@ -1315,7 +1413,7 @@ export const makeSocket = (config: SocketConfig) => {
 				{
 					tag: 'link_code_companion_reg',
 					attrs: {
-						jid: authState.creds.me.id,
+						jid,
 						stage: 'companion_hello',
 
 						should_show_push_notification: 'true'
@@ -1324,7 +1422,7 @@ export const makeSocket = (config: SocketConfig) => {
 						{
 							tag: 'link_code_pairing_wrapped_companion_ephemeral_pub',
 							attrs: {},
-							content: await generatePairingKey()
+							content: await generatePairingKey(pairingCode)
 						},
 						{
 							tag: 'companion_server_auth_key_pub',
@@ -1334,29 +1432,28 @@ export const makeSocket = (config: SocketConfig) => {
 						{
 							tag: 'companion_platform_id',
 							attrs: {},
-							content: getCompanionPlatformId(browser)
+							content: platform.id
 						},
 						{
 							tag: 'companion_platform_display',
 							attrs: {},
-							content: `${browser[1]} (${browser[0]})`
+							content: platform.display
 						},
 						{
 							tag: 'link_code_pairing_nonce',
 							attrs: {},
-							content: '0'
+							content: Buffer.alloc(1)
 						}
 					]
 				}
 			]
 		})
-		return authState.creds.pairingCode
 	}
 
-	async function generatePairingKey() {
+	async function generatePairingKey(pairingCode: string) {
 		const salt = randomBytes(32)
 		const randomIv = randomBytes(16)
-		const key = await derivePairingCodeKey(authState.creds.pairingCode!, salt)
+		const key = await derivePairingCodeKey(pairingCode, salt)
 		const ciphered = aesEncryptCTR(authState.creds.pairingEphemeralKeyPair.public, key, randomIv)
 		return Buffer.concat([salt, randomIv, ciphered])
 	}
@@ -1426,7 +1523,18 @@ export const makeSocket = (config: SocketConfig) => {
 		const refNodes = getBinaryNodeChildren(pairDeviceNode, 'ref')
 		const noiseKeyB64 = Buffer.from(creds.noiseKey.public).toString('base64')
 		const identityKeyB64 = Buffer.from(creds.signedIdentityKey.public).toString('base64')
-		const advB64 = creds.advSecretKey
+		let currentRef: string | undefined
+		// the adv secret is read per render: companion_reg_refresh rotates it while a QR is shown
+		const renderQR = (ref: string) => {
+			const qr = buildPairingQRData(ref, noiseKeyB64, identityKeyB64, creds.advSecretKey, browser)
+			ev.emit('connection.update', { qr })
+		}
+
+		refreshPairingQR = () => {
+			if (currentRef && ws.isOpen) {
+				renderQR(currentRef)
+			}
+		}
 
 		let qrMs = qrTimeout || 60_000 // time to let a QR live
 		const genPairQR = () => {
@@ -1440,16 +1548,35 @@ export const makeSocket = (config: SocketConfig) => {
 				return
 			}
 
-			const ref = (refNode.content as Buffer).toString('utf-8')
-			const qr = buildPairingQRData(ref, noiseKeyB64, identityKeyB64, advB64, browser)
-
-			ev.emit('connection.update', { qr })
+			currentRef = (refNode.content as Buffer).toString('utf-8')
+			renderQR(currentRef)
 
 			qrTimer = setTimeout(genPairQR, qrMs)
 			qrMs = qrTimeout || 20_000 // shorter subsequent qrs
 		}
 
 		genPairQR()
+	})
+	// The server retires the registration material of an unpaired companion. WA Web
+	// (WAWebHandleCompanionReqRefreshNotification) accepts it with a companion_reg_refresh or
+	// pair-device-rotate-qr child, generates a new adv secret and re-renders the QR from it.
+	// The ref on screen has not expired, so it is shown again rather than spending the next one.
+	ws.on('CB:notification,type:companion_reg_refresh', (node: BinaryNode) => {
+		if (!getBinaryNodeChild(node, 'companion_reg_refresh') && !getBinaryNodeChild(node, 'pair-device-rotate-qr')) {
+			logger.warn({ attrs: node.attrs }, 'companion_reg_refresh without an expected child, ignoring')
+			return
+		}
+
+		// a paired session, or a pending pairing-code link, is verified against the current secret
+		if (creds.me) {
+			logger.debug('ignoring companion_reg_refresh: pairing already completed or in progress')
+			return
+		}
+
+		creds.advSecretKey = randomBytes(32).toString('base64')
+		ev.emit('creds.update', { advSecretKey: creds.advSecretKey })
+		logger.info('rotated adv secret on companion_reg_refresh')
+		refreshPairingQR?.()
 	})
 	// device paired for the first time
 	// if device pairs successfully, the server asks to restart the connection
@@ -1573,13 +1700,67 @@ export const makeSocket = (config: SocketConfig) => {
 		)
 	})
 
+	/**
+	 * The server delivers the offline catch-up one batch per offline_batch request and
+	 * holds the rest, live stanzas included, until asked again. WA Web
+	 * (WAWebOfflineHandler) asks for the next batch as soon as the previous one
+	 * has arrived, so keep asking until the offline end marker comes.
+	 */
+	const requestOfflineBatch = async () => {
+		offlineStanzasSinceRequest = 0
+		try {
+			await sendNode({
+				tag: 'ib',
+				attrs: {},
+				content: [{ tag: 'offline_batch', attrs: { count: OFFLINE_BATCH_SIZE.toString() } }]
+			})
+		} catch (error) {
+			logger.warn({ error }, 'failed to request offline batch')
+			// the server holds everything after the current batch until it is asked again,
+			// so a lost request would stall the catch-up while the socket stays open
+			if (offlineCatchUpActive && !closed && ws.isOpen) {
+				clearTimeout(offlineBatchTimer)
+				offlineBatchTimer = setTimeout(() => {
+					offlineBatchTimer = undefined
+					if (offlineCatchUpActive && !closed) {
+						void requestOfflineBatch()
+					}
+				}, OFFLINE_BATCH_DEBOUNCE_MS)
+			}
+		}
+	}
+
+	const stopOfflineCatchUp = () => {
+		offlineCatchUpActive = false
+		offlineStanzasSinceRequest = 0
+		clearTimeout(offlineBatchTimer)
+		offlineBatchTimer = undefined
+	}
+
+	/** counts a stanza of the offline catch-up and asks for the next batch once the current one stops arriving */
+	const noteOfflineStanza = (frame: BinaryNode) => {
+		if (!offlineCatchUpActive || frame.attrs?.offline === undefined) {
+			return
+		}
+
+		offlineStanzasSinceRequest += 1
+		clearTimeout(offlineBatchTimer)
+		offlineBatchTimer = setTimeout(() => {
+			offlineBatchTimer = undefined
+			if (closed || !offlineCatchUpActive || !offlineStanzasSinceRequest) {
+				return
+			}
+
+			logger.debug({ received: offlineStanzasSinceRequest }, 'requesting next offline batch')
+			void requestOfflineBatch()
+		}, OFFLINE_BATCH_DEBOUNCE_MS)
+	}
+
 	ws.on('CB:ib,,offline_preview', async (node: BinaryNode) => {
-		logger.info('offline preview received', JSON.stringify(node))
-		await sendNode({
-			tag: 'ib',
-			attrs: {},
-			content: [{ tag: 'offline_batch', attrs: { count: '100' } }]
-		})
+		logger.info({ attrs: getBinaryNodeChild(node, 'offline_preview')?.attrs }, 'offline preview received')
+		stopOfflineCatchUp()
+		offlineCatchUpActive = true
+		await requestOfflineBatch()
 	})
 
 	ws.on('CB:ib,,edge_routing', (node: BinaryNode) => {
@@ -1598,6 +1779,7 @@ export const makeSocket = (config: SocketConfig) => {
 
 	// called when all offline notifs are handled
 	ws.on('CB:ib,,offline', (node: BinaryNode) => {
+		stopOfflineCatchUp()
 		const child = getBinaryNodeChild(node, 'offline')
 		const offlineNotifs = +(child?.attrs.count || 0)
 
@@ -1613,12 +1795,13 @@ export const makeSocket = (config: SocketConfig) => {
 	// update credentials when required
 	ev.on('creds.update', update => {
 		const name = update.me?.name
-		// if name has just been received
-		if (creds.me?.name !== name) {
+		// only when a new name has been received: most updates carry no `me`, and a nameless
+		// presence is encoded as a bare <presence/>, which the server treats as "available"
+		if (name && creds.me?.name !== name) {
 			logger.debug({ name }, 'updated pushName')
 			sendNode({
 				tag: 'presence',
-				attrs: { name: name! }
+				attrs: { name }
 			}).catch(err => {
 				logger.warn({ trace: err.stack }, 'error in sending presence update on name change')
 			})
@@ -1764,10 +1947,6 @@ export const makeSocket = (config: SocketConfig) => {
 		sendWAMBuffer,
 		executeUSyncQuery,
 		onWhatsApp,
-		/** Resolve a phone-number JID to its linked-device LID using the persisted mapping/USync fallback. */
-		getLIDForPN: (pn: string) => signalRepository.lidMapping.getLIDForPN(pn),
-		/** Resolve a linked-device LID to its phone-number JID using the persisted mapping/USync fallback. */
-		getPNForLID: (lid: string) => signalRepository.lidMapping.getPNForLID(lid),
 		fetchAccountReachoutTimelock,
 		fetchNewChatMessageCap
 	}

@@ -1,6 +1,8 @@
+import { Boom } from '@hapi/boom'
 import type { NewsletterCreateResponse, SocketConfig, WAMediaUpload } from '../Types'
 import type { NewsletterMetadata, NewsletterUpdate } from '../Types'
 import { QueryIds, XWAPaths } from '../Types'
+import { generateMessageIDV2 } from '../Utils/generics'
 import { generateProfilePicture } from '../Utils/messages-media'
 import { getBinaryNodeChild } from '../WABinary'
 import { makeGroupsSocket } from './groups'
@@ -34,22 +36,30 @@ const extractNewsletterInviteCode = (value: string): string => {
 	return trimmed
 }
 
-const parseNewsletterCreateResponse = (response: NewsletterCreateResponse): NewsletterMetadata => {
+const parseNewsletterCreateResponse = (response: NewsletterCreateResponse | null): NewsletterMetadata => {
+	if (!response?.id) {
+		throw new Boom('Failed to create newsletter, the response has no id', { statusCode: 400, data: response })
+	}
+
+	// A channel created without a picture comes back with `picture: null`
+	// (WAWebMexCreateNewsletterJobMutation selects it as a nullable XWA2Picture).
 	const { id, thread_metadata: thread, viewer_metadata: viewer } = response
 	return {
 		id: id,
 		owner: undefined,
-		name: thread.name.text,
-		creation_time: parseInt(thread.creation_time, 10),
-		description: thread.description.text,
-		invite: thread.invite,
-		subscribers: parseInt(thread.subscribers_count, 10),
-		verification: thread.verification,
-		picture: {
-			id: thread.picture.id,
-			directPath: thread.picture.direct_path
-		},
-		mute_state: viewer.mute
+		name: thread?.name?.text ?? '',
+		creation_time: thread?.creation_time ? parseInt(thread.creation_time, 10) : undefined,
+		description: thread?.description?.text,
+		invite: thread?.invite,
+		subscribers: thread?.subscribers_count ? parseInt(thread.subscribers_count, 10) : undefined,
+		verification: thread?.verification,
+		picture: thread?.picture
+			? {
+					id: thread.picture.id,
+					directPath: thread.picture.direct_path
+				}
+			: undefined,
+		mute_state: viewer?.mute
 	}
 }
 
@@ -58,12 +68,50 @@ const parseNewsletterMetadata = (result: unknown): NewsletterMetadata | null => 
 		return null
 	}
 
+	// Keep the raw XWA2Newsletter fields upstream exposes (state, thread_metadata,
+	// viewer_metadata) alongside the flat fields parsed below.
+	const withRawFields = (flat: NewsletterMetadata, raw: Record<string, unknown>): NewsletterMetadata => ({
+		...flat,
+		...(raw.state && typeof raw.state === 'object' ? { state: raw.state as NewsletterMetadata['state'] } : {}),
+		...(raw.thread_metadata && typeof raw.thread_metadata === 'object'
+			? { thread_metadata: raw.thread_metadata as NewsletterMetadata['thread_metadata'] }
+			: {}),
+		...('viewer_metadata' in raw ? { viewer_metadata: raw.viewer_metadata as NewsletterMetadata['viewer_metadata'] } : {}),
+		...(Array.isArray(raw.reaction_codes)
+			? { reaction_codes: raw.reaction_codes as NewsletterMetadata['reaction_codes'] }
+			: {})
+	})
+
+	const parseRawThreadMetadata = (raw: Record<string, unknown>): NewsletterMetadata => {
+		try {
+			return withRawFields(parseNewsletterCreateResponse(raw as unknown as NewsletterCreateResponse), raw)
+		} catch {
+			// Partial data — build best-effort flat object
+			const thread = raw.thread_metadata as Record<string, unknown>
+			const nameObj = thread.name as Record<string, unknown> | undefined
+			const name = typeof thread.name === 'string' ? thread.name : ((nameObj?.text as string | undefined) ?? 'Unknown')
+			const descriptionObj = thread.description as Record<string, unknown> | undefined
+			return withRawFields(
+				{
+					id: (raw.id as string) ?? '',
+					name,
+					invite: thread.invite as string | undefined,
+					description:
+						typeof thread.description === 'string' ? thread.description : (descriptionObj?.text as string | undefined),
+					subscribers: thread.subscribers_count ? parseInt(thread.subscribers_count as string, 10) : undefined,
+					verification: thread.verification as 'VERIFIED' | 'UNVERIFIED' | undefined
+				},
+				raw
+			)
+		}
+	}
+
 	// Already-flat shape: { id, name, invite, ... }
 	if ('id' in result && typeof result.id === 'string') {
 		// If it also has thread_metadata, parse it properly rather than returning raw.
 		const r = result as Record<string, unknown>
 		if (r.thread_metadata && typeof r.thread_metadata === 'object') {
-			return parseNewsletterCreateResponse(result as NewsletterCreateResponse)
+			return parseRawThreadMetadata(r)
 		}
 
 		return result as NewsletterMetadata
@@ -79,22 +127,7 @@ const parseNewsletterMetadata = (result: unknown): NewsletterMetadata | null => 
 	// This is identical to NewsletterCreateResponse — reuse that parser.
 	const r = result as Record<string, unknown>
 	if (r.thread_metadata && typeof r.thread_metadata === 'object') {
-		try {
-			return parseNewsletterCreateResponse(result as NewsletterCreateResponse)
-		} catch {
-			// Partial data — build best-effort flat object
-			const thread = r.thread_metadata as Record<string, unknown>
-			const nameObj = thread.name as Record<string, unknown> | undefined
-			const name = typeof thread.name === 'string' ? thread.name : ((nameObj?.text as string | undefined) ?? 'Unknown')
-			return {
-				id: (r.id as string) ?? '',
-				name,
-				invite: thread.invite as string | undefined,
-				description: (thread.description as Record<string, unknown> | undefined)?.text as string | undefined,
-				subscribers: thread.subscribers_count ? parseInt(thread.subscribers_count as string, 10) : undefined,
-				verification: thread.verification as 'VERIFIED' | 'UNVERIFIED' | undefined
-			}
-		}
+		return parseRawThreadMetadata(r)
 	}
 
 	return null
@@ -149,7 +182,7 @@ export const makeNewsletterSocket = (config: SocketConfig) => {
 					description: description ?? null
 				}
 			}
-			const rawResponse = await executeWMexQuery<NewsletterCreateResponse>(
+			const rawResponse = await executeWMexQuery<NewsletterCreateResponse | null>(
 				variables,
 				QueryIds.CREATE,
 				XWAPaths.xwa2_newsletter_create
@@ -248,14 +281,16 @@ export const makeNewsletterSocket = (config: SocketConfig) => {
 		},
 
 		newsletterReactMessage: async (jid: string, serverId: string, reaction?: string) => {
-			await query({
+			// WASmaxMessagePublishNewsletterRPC expects a message stanza ID (WAWebMsgKey.newId), not an IQ tag,
+			// and reports rejections on the <ack error="..."> attribute rather than an <error> child node.
+			const result = await query({
 				tag: 'message',
 				attrs: {
 					to: jid,
 					...(reaction ? {} : { edit: '7' }),
 					type: 'reaction',
 					server_id: serverId,
-					id: generateMessageTag()
+					id: generateMessageIDV2(sock.authState?.creds?.me?.id)
 				},
 				content: [
 					{
@@ -264,6 +299,12 @@ export const makeNewsletterSocket = (config: SocketConfig) => {
 					}
 				]
 			})
+			if (result?.attrs?.error) {
+				throw new Boom('Server rejected the newsletter reaction', {
+					statusCode: Number(result.attrs.error) || 502,
+					data: result
+				})
+			}
 		},
 
 		newsletterFetchMessages: async (jid: string, count: number, since: number, after: number) => {

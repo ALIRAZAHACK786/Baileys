@@ -194,7 +194,7 @@ export const executeWMexQuery = async <T>(
 	if (child) {
 		const data = parseWMexJson(child.content)
 		if (!data) {
-			if (dataPath === 'xwa2_newsletter_metadata') {
+			if (dataPath === 'xwa2_newsletter') {
 				const metadata = extractNewsletterMetadataFromBinaryNode(child)
 				if (metadata) return metadata as T
 				const id = extractNewsletterJidFromBinaryNode(child)
@@ -206,7 +206,7 @@ export const executeWMexQuery = async <T>(
 			}
 			// Android returns protobuf here, not JSON — pull the JID out directly.
 			// Covers every newsletter path, not just metadata.
-			const contentStr = child.content?.toString() ?? ''
+			const contentStr = (dataPath || '').startsWith('xwa2_newsletter') ? (child.content?.toString() ?? '') : ''
 			const jidMatch = contentStr.match(/120363\d{10,}/)
 			if (jidMatch) {
 				return { id: `${jidMatch[0]}@newsletter` } as unknown as T

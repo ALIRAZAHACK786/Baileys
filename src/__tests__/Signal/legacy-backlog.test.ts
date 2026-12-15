@@ -1,6 +1,7 @@
 import { describe, expect, it } from '@jest/globals'
-import { importLegacySessionRecordV1 } from '@whiskeysockets/baileys-core'
+import { importLegacySessionRecordV1 } from 'baileys-core'
 import { isLegacySessionRecord, type LegacySessionRecord, toTypedRecord } from 'libsignal/session-format'
+import { createRequire } from 'node:module'
 import P from 'pino'
 import { makeLibSignalRepository } from '../../Signal/libsignal'
 import type { SignalAuthState, SignalDataSet, SignalDataTypeMap, SignalKeyStore } from '../../Types'
@@ -37,16 +38,10 @@ type OldProtobuf = {
 	WhisperMessage: { decode(bytes: Uint8Array): { counter: number; ephemeralKey: Buffer } }
 }
 
-// SKIPPED: this suite drives the pre-7.0 libsignal-node class engine
-// (SessionRecord, SessionCipher, ProtocolAddress, libsignal/src/protobufs.js),
-// which the libsignal 7.0 rewrite removed — the installed libsignal 7.0.0 and
-// the upstream 7.1.1 workspace libsignal export none of it, and the workspace
-// libsignal exports map blocks ./src/protobufs.js, so the suite cannot pass
-// against libsignal 7.x anywhere, upstream included. The stubs below only keep
-// the file type-checking and loading; the same legacy-session interop is
-// covered by rollback.test.ts and the Signal migration fixtures.
-const old = undefined as unknown as OldEngine
-const protobuf = undefined as unknown as OldProtobuf
+const require = createRequire(import.meta.resolve('baileys-core'))
+const requireRelease = createRequire(require.resolve('baileys'))
+const old = requireRelease('libsignal') as OldEngine
+const protobuf = requireRelease('libsignal/src/protobufs.js') as OldProtobuf
 const logger = P({ level: 'silent' })
 const { aliceJid, bobJid } = fixture.jids
 const aliceAddress = '5511900000001.0'
@@ -170,7 +165,7 @@ const legacySession = (data: Data) => {
 	return stored
 }
 
-describe.skip('legacy skipped-key backlog', () => {
+describe('legacy skipped-key backlog', () => {
 	it('preserves imported retention through reload, draining, and a later forward step', async () => {
 		const { creds, data, ephemeralKey } = prepareBacklog(4000)
 		const message = await makeMessages(ephemeralKey)

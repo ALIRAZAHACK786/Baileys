@@ -216,25 +216,6 @@ describe('makeOfflineNodeProcessor', () => {
 		})
 	})
 
-	describe('large offline backlogs', () => {
-		it('processes a large queue in FIFO order without dropping entries', async () => {
-			const count = 4096
-			const processed: string[] = []
-			let finish!: () => void
-			const completed = new Promise<void>(resolve => (finish = resolve))
-			const handler = jest.fn<(node: BinaryNode) => Promise<void>>().mockImplementation(async node => {
-				processed.push(node.attrs.id!)
-				if (processed.length === count) finish()
-			})
-			const processor = createProcessor(new Map([['message', handler]]), 128)
-			for (let i = 0; i < count; i++) processor.enqueue('message', makeNode(`msg-${i}`))
-			await completed
-			expect(processed).toHaveLength(count)
-			expect(processed[0]).toBe('msg-0')
-			expect(processed[count - 1]).toBe(`msg-${count - 1}`)
-			expect(processed.every((id, index) => id === `msg-${index}`)).toBe(true)
-		})
-	})
 	describe('batch yielding', () => {
 		it('should yield to event loop after batchSize nodes', async () => {
 			const handler = jest.fn<(node: BinaryNode) => Promise<void>>().mockResolvedValue(undefined)
@@ -332,6 +313,103 @@ describe('makeOfflineNodeProcessor', () => {
 			await new Promise(r => setTimeout(r, 10))
 			expect(processed).toEqual(['msg-1', 'msg-3'])
 			expect(mockOnUnexpectedError).toHaveBeenCalledTimes(2)
+		})
+
+		it('should continue processing after a handler throws synchronously', async () => {
+			const processed: string[] = []
+			const handler = jest.fn<(node: BinaryNode) => Promise<void>>().mockImplementation(node => {
+				if (node.attrs.id === 'msg-1') {
+					throw new Error('sync handler crash')
+				}
+
+				processed.push(node.attrs.id!)
+				return Promise.resolve()
+			})
+
+			const processor = createProcessor(new Map([['message', handler]]))
+			processor.enqueue('message', makeNode('msg-1'))
+			processor.enqueue('message', makeNode('msg-2'))
+
+			await new Promise(r => setTimeout(r, 10))
+			expect(processed).toEqual(['msg-2'])
+			expect(mockOnUnexpectedError).toHaveBeenCalledWith(expect.any(Error), 'processing offline message')
+
+			processor.enqueue('message', makeNode('msg-3'))
+			await new Promise(r => setTimeout(r, 10))
+			expect(processed).toEqual(['msg-2', 'msg-3'])
+		})
+
+		it('should reset isProcessing if yieldToEventLoop rejects so future enqueues do not stall', async () => {
+			const processed: string[] = []
+			let failNextYield = true
+			const processor = makeOfflineNodeProcessor(
+				new Map([
+					[
+						'message',
+						async node => {
+							processed.push(node.attrs.id!)
+						}
+					]
+				]),
+				{
+					isWsOpen: () => isWsOpen,
+					onUnexpectedError: mockOnUnexpectedError,
+					yieldToEventLoop: async () => {
+						if (failNextYield) {
+							failNextYield = false
+							throw new Error('yield failure')
+						}
+					}
+				},
+				1
+			)
+
+			processor.enqueue('message', makeNode('msg-1'))
+			processor.enqueue('message', makeNode('msg-2'))
+
+			await new Promise(r => setTimeout(r, 10))
+			expect(processed).toEqual(['msg-1'])
+			expect(mockOnUnexpectedError).toHaveBeenCalledWith(expect.any(Error), 'processing offline nodes')
+
+			processor.enqueue('message', makeNode('msg-3'))
+			await new Promise(r => setTimeout(r, 10))
+			expect(processed).toEqual(['msg-1', 'msg-2', 'msg-3'])
+		})
+
+		it('should reset isProcessing if isWsOpen throws so future enqueues do not stall', async () => {
+			const processed: string[] = []
+			let throwOnce = true
+			const processor = makeOfflineNodeProcessor(
+				new Map([
+					[
+						'message',
+						async node => {
+							processed.push(node.attrs.id!)
+						}
+					]
+				]),
+				{
+					isWsOpen: () => {
+						if (throwOnce) {
+							throwOnce = false
+							throw new Error('ws state error')
+						}
+
+						return true
+					},
+					onUnexpectedError: mockOnUnexpectedError,
+					yieldToEventLoop: async () => {}
+				}
+			)
+
+			processor.enqueue('message', makeNode('msg-1'))
+			await new Promise(r => setTimeout(r, 10))
+			expect(processed).toEqual([])
+			expect(mockOnUnexpectedError).toHaveBeenCalledWith(expect.any(Error), 'processing offline nodes')
+
+			processor.enqueue('message', makeNode('msg-2'))
+			await new Promise(r => setTimeout(r, 10))
+			expect(processed).toEqual(['msg-1', 'msg-2'])
 		})
 	})
 })

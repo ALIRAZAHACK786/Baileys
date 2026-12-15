@@ -1,11 +1,13 @@
 import { describe, expect, it } from '@jest/globals'
-import { importLegacySessionRecordV1 } from '@whiskeysockets/baileys-core'
+import { importLegacySessionRecordV1 } from 'baileys-core'
 import {
 	fromTypedRecord,
 	isLegacySessionRecord,
 	type LegacySessionRecord,
 	toTypedRecord
 } from 'libsignal/session-format'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
 import P from 'pino'
 import { proto } from 'protococktail'
 import { makeLibSignalRepository } from '../../Signal/libsignal'
@@ -76,13 +78,9 @@ const { aliceJid, groupJid } = fixture.jids
 const sessionAddr = '5511900000001.0'
 
 const makeOldRepository = async (auth: SignalAuthState) => {
-	// Flat-repo adaptation of the upstream monorepo resolution: upstream loads the
-	// engine as the installed `baileys` package (require.resolve('baileys') from
-	// baileys-core, then ./Signal/libsignal.js), which only exists as a workspace
-	// symlink in the monorepo. Here the same module is imported from source —
-	// jest's moduleNameMapper strips the .js extension to the .ts file — which is
-	// the identical engine the built lib/ would contain.
-	const oldEngine = (await import('../../Signal/libsignal.js')) as {
+	const require = createRequire(import.meta.resolve('baileys-core'))
+	const oldModule = new URL('./Signal/libsignal.js', pathToFileURL(require.resolve('baileys')))
+	const oldEngine = (await import(oldModule.href)) as {
 		makeLibSignalRepository(
 			auth: SignalAuthState,
 			logger: ILogger

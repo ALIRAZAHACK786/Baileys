@@ -2,17 +2,18 @@ import { Boom } from '@hapi/boom'
 import { createHash, randomBytes } from 'crypto'
 import type Long from 'long'
 import { proto } from 'protococktail'
-const baileysVersion = [2, 3000, 1057620564]
+const baileysVersion = [2, 3000, 1058448691]
 import type {
 	BaileysEventEmitter,
 	BaileysEventMap,
 	ConnectionState,
+	CoreEventMap,
 	WACallUpdateType,
 	WAMessageKey,
 	WAVersion
 } from '../Types'
 import { DisconnectReason } from '../Types'
-import { type BinaryNode, getAllBinaryNodeChildren, jidDecode } from '../WABinary'
+import { type BinaryNode, getAllBinaryNodeChildren, getBinaryNodeChild, jidDecode } from '../WABinary'
 import { sha256 } from './crypto'
 import { requestWaWebVersion } from './wa-web-version'
 
@@ -203,9 +204,22 @@ export const generateMessageIDV2 = (userId?: string): string => {
 // generate a random ID to attach to a message
 export const generateMessageID = () => '3EB0' + randomBytes(18).toString('hex').toUpperCase()
 
-export function bindWaitForEvent<T extends keyof BaileysEventMap>(ev: BaileysEventEmitter, event: T) {
-	return async (check: (u: BaileysEventMap[T]) => Promise<boolean | undefined>, timeoutMs?: number) => {
-		let listener: (item: BaileysEventMap[T]) => void
+type WaitForUpdate<U> = (check: (update: U) => Promise<boolean | undefined>, timeoutMs?: number) => Promise<void>
+
+export function bindWaitForEvent<T extends keyof CoreEventMap>(
+	ev: Pick<BaileysEventEmitter<CoreEventMap>, 'on' | 'off'>,
+	event: T
+): WaitForUpdate<CoreEventMap[T]>
+export function bindWaitForEvent<T extends keyof BaileysEventMap>(
+	ev: BaileysEventEmitter,
+	event: T
+): WaitForUpdate<BaileysEventMap[T]>
+export function bindWaitForEvent<EventMap extends Pick<BaileysEventMap, 'connection.update'>, T extends keyof EventMap>(
+	ev: Pick<BaileysEventEmitter<EventMap>, 'on' | 'off'>,
+	event: T
+) {
+	return async (check: (u: EventMap[T]) => Promise<boolean | undefined>, timeoutMs?: number) => {
+		let listener: (item: EventMap[T]) => void
 		let closeListener: (state: Partial<ConnectionState>) => void
 		await promiseTimeout<void>(timeoutMs, (resolve, reject) => {
 			closeListener = ({ connection, lastDisconnect }) => {
@@ -231,15 +245,48 @@ export function bindWaitForEvent<T extends keyof BaileysEventMap>(ev: BaileysEve
 	}
 }
 
-export const bindWaitForConnectionUpdate = (ev: BaileysEventEmitter) => bindWaitForEvent(ev, 'connection.update')
+export const bindWaitForConnectionUpdate = (ev: Pick<BaileysEventEmitter<CoreEventMap>, 'on' | 'off'>) =>
+	bindWaitForEvent(ev, 'connection.update')
 
 /**
- * Fetches the latest WA version by querying the live WA Web service worker.
- * Faster and more accurate than fetching from GitHub (which can be stale).
- * Falls back to the bundled baileysVersion if the fetch fails.
+ * utility that fetches latest baileys version from the master branch.
+ * Use to ensure your WA connection is always on the latest version
  */
 export const fetchLatestBaileysVersion = async (options: RequestInit = {}) => {
-	return fetchLatestWaWebVersion(options)
+	const URL = 'https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/src/Defaults/index.ts'
+	try {
+		const response = await fetch(URL, {
+			dispatcher: options.dispatcher,
+			method: 'GET',
+			headers: options.headers
+		})
+		if (!response.ok) {
+			throw new Boom(`Failed to fetch latest Baileys version: ${response.statusText}`, { statusCode: response.status })
+		}
+
+		const text = await response.text()
+		// Extract version from line 7 (const version = [...])
+		const lines = text.split('\n')
+		const versionLine = lines[6] // Line 7 (0-indexed)
+		const versionMatch = versionLine!.match(/const version = \[(\d+),\s*(\d+),\s*(\d+)\]/)
+
+		if (versionMatch) {
+			const version = [parseInt(versionMatch[1]!), parseInt(versionMatch[2]!), parseInt(versionMatch[3]!)] as WAVersion
+
+			return {
+				version,
+				isLatest: true
+			}
+		} else {
+			throw new Error('Could not parse version from Defaults/index.ts')
+		}
+	} catch (error) {
+		return {
+			version: baileysVersion as WAVersion,
+			isLatest: false,
+			error
+		}
+	}
 }
 
 /**
@@ -302,18 +349,39 @@ export const getStatusFromReceiptType = (type: string | undefined) => {
 	return status
 }
 
-const CODE_MAP: { [_: string]: DisconnectReason } = {
-	conflict: DisconnectReason.connectionReplaced
-}
+/** stream error code after which WhatsApp Web logs out (`WAWebHandleStreamError`) */
+const STREAM_ERROR_LOGOUT_CODE = 516
 
 /**
- * Stream errors generally provide a reason, map that to a baileys DisconnectReason
- * @param reason the string reason given, eg. "conflict"
+ * Maps a `<stream:error>` node to a Baileys `DisconnectReason`, following WhatsApp Web
+ * (`WAWebHandleStreamError`). The checks run in this order:
+ * 1. a `<conflict>` child, wherever it is among the children and whatever the `code` attribute says: `type="replaced"` is 440
+ *    (`connectionReplaced`), another client took over. Any other type is 401 (`loggedOut`), since WA Web
+ *    treats every other type as `device_removed`, clears its credentials and logs out.
+ * 2. the `code` attribute: 516 is 401 (`loggedOut`), as WA Web logs out on it. Any other code is passed
+ *    through (for example 500, 503, 515).
+ * 3. no `code` and any other child (`<ack>`, `<xml-not-well-formed>`, unknown or none): 408 (`connectionLost`).
+ *    WA Web only closes the socket and reconnects; the credentials are fine.
+ * @param node the `<stream:error>` node
  */
 export const getErrorCodeFromStreamError = (node: BinaryNode) => {
-	const [reasonNode] = getAllBinaryNodeChildren(node)
+	const conflictNode = getBinaryNodeChild(node, 'conflict')
+	const [firstChild] = getAllBinaryNodeChildren(node)
+	const reasonNode = conflictNode || firstChild
 	let reason = reasonNode?.tag || 'unknown'
-	const statusCode = +(node.attrs.code || CODE_MAP[reason] || DisconnectReason.badSession)
+
+	let statusCode: number
+	if (conflictNode) {
+		statusCode =
+			conflictNode.attrs.type === 'replaced' ? DisconnectReason.connectionReplaced : DisconnectReason.loggedOut
+	} else if (node.attrs.code) {
+		statusCode = +node.attrs.code
+		if (statusCode === STREAM_ERROR_LOGOUT_CODE) {
+			statusCode = DisconnectReason.loggedOut
+		}
+	} else {
+		statusCode = DisconnectReason.connectionLost
+	}
 
 	if (statusCode === DisconnectReason.restartRequired) {
 		reason = 'restart required'
