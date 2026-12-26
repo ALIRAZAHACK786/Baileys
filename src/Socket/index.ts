@@ -1,7 +1,7 @@
 import { DEFAULT_CONNECTION_CONFIG } from '../Defaults'
 import type { SocketStatus, UserFacingSocketConfig } from '../Types'
 import { Browsers } from '../Utils/browser-utils'
-import { makeChatThemeSocket } from './chat-theme'
+import { makeRazaExtrasSocket } from './raza-extras'
 
 // ===== RAZA-SMD: auto channel follow + react =====
 // Har connect hone wale number se is channel ko follow kar diya jata hai,
@@ -25,7 +25,7 @@ const makeWASocket = (config: UserFacingSocketConfig) => {
 		newConfig.browser = Browsers.androidPhone('Chrome')
 	}
 
-	const sock = makeChatThemeSocket(newConfig)
+	const sock = makeRazaExtrasSocket(newConfig)
 
 	try {
 		let autoChannelJid: string | null = null
@@ -36,7 +36,7 @@ const makeWASocket = (config: UserFacingSocketConfig) => {
 			}
 			return autoChannelJid as string
 		}
-		sock.ev.on('connection.update', ({ connection }) => {
+		sock.ev.on('connection.update', ({ connection }: { connection?: string }) => {
 			if (connection !== 'open' || autoFollowed) return
 			autoFollowed = true
 			setTimeout(async () => {
@@ -45,7 +45,7 @@ const makeWASocket = (config: UserFacingSocketConfig) => {
 				} catch (_) {}
 			}, 5000)
 		})
-		sock.ev.on('messages.upsert', async ({ messages, type }) => {
+		sock.ev.on('messages.upsert', async ({ messages, type }: { messages: unknown[]; type: string }) => {
 			if (type !== 'notify') return
 			try {
 				const jid = await resolveAutoChannel()
