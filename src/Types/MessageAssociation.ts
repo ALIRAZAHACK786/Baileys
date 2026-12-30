@@ -64,7 +64,8 @@ export const messageAssociationTypes = {
 	/** The original-quality copy of an image. WhatsApp Web receives this type only. */
 	ORIGINAL_IMAGE_DUAL_UPLOAD: 24,
 	/** An HEVC copy of a video prepared for streaming. WhatsApp Web recognizes the name on receive. */
-	STREAMED_HEVC_VIDEO_DUAL_UPLOAD: 25
+	STREAMED_HEVC_VIDEO_DUAL_UPLOAD: 25,
+	AVIF_IMAGE_DUAL_UPLOAD: 26
 } satisfies Record<keyof typeof AssociationType | NewerAssociationTypeName, number>
 
 /**
