@@ -1,5 +1,6 @@
 import { jest } from '@jest/globals'
 import P from 'pino'
+import { proto } from 'protococktail'
 import { AbstractSocketClient } from '../../Socket/Client/types'
 import type { WAMessageContent } from '../../Types'
 import type { BinaryNode } from '../../WABinary'
@@ -176,5 +177,21 @@ describe('sticker pack stanza', () => {
 
 		expect(stanza.attrs.type).toBe('media')
 		expect(new Set(encMediaTypes(stanza))).toEqual(new Set(['sticker_pack']))
+	})
+})
+
+// Android ignores a chat theme/wallpaper setting unless it arrives as
+// stanza type="media" with <enc mediatype="chat_theme">
+describe('chat theme stanza', () => {
+	it('is sent as media with <enc mediatype="chat_theme">', async () => {
+		const stanza = await relay({
+			protocolMessage: {
+				type: proto.Message.ProtocolMessage.Type.CHAT_THEME_SETTING,
+				chatThemeSetting: { settingTimestampMs: Date.now(), colorSchemeId: 'Emerald@Minimal' }
+			}
+		} as never)
+
+		expect(stanza.attrs.type).toBe('media')
+		expect(new Set(encMediaTypes(stanza))).toEqual(new Set(['chat_theme']))
 	})
 })

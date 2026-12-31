@@ -261,6 +261,14 @@ const getEncMediaType = (message: proto.IMessage | null | undefined, depth = 0):
 	if (message.messageHistoryBundle) return 'group_history'
 	if (message.musicMessage) return 'music'
 	if (message.albumMessage) return 'collection'
+	// Chat theme/wallpaper: Android silently ignores the setting unless the
+	// <enc> carries mediatype="chat_theme" (with stanza type="media")
+	if (
+		message.protocolMessage?.chatThemeSetting ||
+		message.protocolMessage?.type === proto.Message.ProtocolMessage.Type.CHAT_THEME_SETTING
+	) {
+		return 'chat_theme'
+	}
 
 	const container = message.questionMessage || message.questionReplyMessage || message.newsletterAdminProfileMessage
 	return container ? getEncMediaType(container.message, depth + 1) : undefined
@@ -2300,6 +2308,15 @@ export const makeMessagesSocket = (
 
 		if (normalizedMessage.eventMessage || normalizedMessage.encEventResponseMessage) {
 			return 'event'
+		}
+
+		// Chat theme/wallpaper goes out as stanza type="media" with
+		// <enc mediatype="chat_theme">, otherwise Android ignores it
+		if (
+			normalizedMessage.protocolMessage?.chatThemeSetting ||
+			normalizedMessage.protocolMessage?.type === proto.Message.ProtocolMessage.Type.CHAT_THEME_SETTING
+		) {
+			return 'media'
 		}
 
 		if (getMediaType(normalizedMessage) !== '') {
